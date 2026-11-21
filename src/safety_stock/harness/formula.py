@@ -48,7 +48,7 @@ WAVG_STATE_ITEMS = {
     '결품확률': 'stockout_prob', '결품위험': 'stockout_risk',
 }
 GRADE_ITEMS = ('회전율', '단가등급', '회전율등급', '리드타임등급', '점수', '종합점수', '재고등급')
-RESULT_ITEMS = (*WAVG_ITEMS, '적정재고일수', '안전재고일수', *WAVG_STATE_ITEMS, '기준간공유값', '기준별재고주수')
+RESULT_ITEMS = (*WAVG_ITEMS, '적정재고일수', '안전재고일수', *WAVG_STATE_ITEMS, '기준별수요', '기준간공유값', '기준별재고주수')
 
 
 # ---------- 재고등급(문서 §1) ----------
@@ -312,6 +312,8 @@ def _check_results(col: _Collector, run: PipelineRun, settings: Settings, grades
             col.compare(name, sku, [(b, exp[b][field], getattr(r.bases[b], field)) for b in BASES])
         for name, field in WAVG_STATE_ITEMS.items():
             col.compare(name, sku, [(None, w[field], getattr(rw, field))])
+        col.compare('기준별수요', sku, [(b, exp[b]['demand_week'], r.bases[b].demand_week) for b in BASES[1:]],
+                    note='실적·FCST기준 주수요(평균 × 보정계수)')
         col.compare('기준간공유값', sku, [(f'{b} {label}', getattr(rw, field), getattr(r.bases[b], field))
                                        for b in BASES[1:] for label, field in SHARED_FIELDS.items()],
                     note='기대값=가중평균 값, 계산값=실적·FCST기준 값(문서 §2(5) SKU당 하나)')

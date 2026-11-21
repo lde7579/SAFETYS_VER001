@@ -34,7 +34,7 @@ def _layer_text(layer: int, checks: list[Check]) -> str:
         return '건너뜀'
     blocked, warned, unable = (_count(mine, s) for s in ('막힘', '경고', '검사불가'))
     if blocked:
-        head = f'막힘 {blocked}'
+        head = f'막힘 {blocked}' + (f' · 경고 {warned}' if warned else '')
     elif warned:
         head = f'경고 {warned}'
     elif unable:

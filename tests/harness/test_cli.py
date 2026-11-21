@@ -56,7 +56,7 @@ def test_cli_blocked_no_save(files, capsys):
 
 @pytest.mark.parametrize('extra', [['--validation-weeks', '43-35'], ['--fcst-weeks', '0'],
                                    ['--select-weeks', 'x'], ['--holdout-weeks', '9'],
-                                   ['--select-weeks', '30-34']])
+                                   ['--select-weeks', '30-34'], ['--holdout-weeks', '38-43']])
 def test_cli_bad_weeks_exit_2(files, capsys, extra):
     assert main(_argv(files, *extra)) == 2
     assert '입력 오류' in capsys.readouterr().out
@@ -94,3 +94,40 @@ def test_skip_shake_is_warning(files, capsys):
     wb = openpyxl.load_workbook(files[2] / 'out.xlsx')
     rows = [[c.value for c in r] for r in wb['3겹_흔들기'].iter_rows(min_row=2)]
     assert any('검사불가' in r and '건너뜀' in r[1] for r in rows)
+
+
+def test_cli_stage_exception_becomes_blocked(files, capsys, monkeypatch):
+    from safety_stock.harness import __main__ as cli
+
+    def boom(run):
+        raise RuntimeError('일부러')
+
+    monkeypatch.setattr(cli, 'check_results', boom)
+    assert main(_argv(files)) == 2
+    out = capsys.readouterr().out
+    assert '하네스 실행 오류' in out and 'RuntimeError' in out and '판정: 막힘' in out
+    assert (files[2] / 'out.xlsx').exists()
+
+
+def test_cli_last_resort_guard(files, capsys, monkeypatch):
+    from safety_stock.harness import __main__ as cli
+
+    def boom(*a, **k):
+        raise RuntimeError('일부러')
+
+    monkeypatch.setattr(cli, 'verdict', boom)
+    assert main(_argv(files)) == 2
+    assert '하네스 실행 오류' in capsys.readouterr().out
+
+
+def test_cli_out_equals_baseline_exit_2(files, capsys):
+    b, a, d = files
+    argv = [str(b), '--actual', str(a), '-o', str(d / 'same.json'), '--baseline', str(d / 'same.json'),
+            '--skip-shake']
+    assert main(argv) == 2
+    assert '입력 오류' in capsys.readouterr().out
+
+
+def test_console_shows_blocked_and_warning_counts():
+    checks = [Check(2, 'b', 't', '경고'), Check(2, 'c', 't', '막힘'), Check(2, 'd', 't', '막힘')]
+    assert '막힘 2 · 경고 1' in console_summary(checks, ('막힘', 2), None)

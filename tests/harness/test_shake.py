@@ -155,3 +155,42 @@ def test_holdout_weeks_absent_unverifiable(books, default_settings, tmp_path):
     original = run_pipeline(base, actual, settings)
     checks = run_shake(base, actual, settings, original, tmp_path, only={20})
     assert len(checks) == 1 and checks[0].status == '검사불가' and 'holdout' in checks[0].note
+
+
+def test_spike_scenario_passes_when_actual_weight_is_zero(books, default_settings, tmp_path):
+    base, actual = clone_wb(books[0]), books[1]
+    ws = base['W30 구매마스터']
+    ws.cell(row=_row(ws, 'F1'), column=_col(ws, '실적 가중치')).value = 0
+    ws.cell(row=_row(ws, 'F1'), column=_col(ws, 'FCST 가중치')).value = 1
+    original = run_pipeline(base, actual, default_settings)
+    assert pick_target(original) == 'F1'
+    checks = run_shake(base, actual, default_settings, original, tmp_path, only={16})
+    assert checks[0].status == '통과', checks[0].actual
+
+
+def test_cli_scenario_catches_system_exit_and_checks_message(books, default_settings, tmp_path, monkeypatch):
+    import safety_stock.__main__ as main_mod
+    ctx = _ctx(books, default_settings, tmp_path)
+    sc = next(s for s in SCENARIOS if s.no == 4)
+
+    def exits(argv):
+        raise SystemExit(2)
+
+    monkeypatch.setattr(main_mod, 'main', exits)
+    res = shake._run_cli(sc, ctx, '전체')
+    assert res[0].status == '막힘'  # 메시지에 --actual-last-week가 없으면 통과 아님
+
+    monkeypatch.setattr(main_mod, 'main', lambda argv: (print('입력 오류: --actual-last-week 겹침'), 2)[1])
+    assert shake._run_cli(sc, ctx, '전체')[0].status == '통과'
+
+
+def test_search_scenario_unverifiable_when_no_choices(books, default_settings, tmp_path, monkeypatch):
+    ctx = _ctx(books, default_settings, tmp_path)
+    sc = next(s for s in SCENARIOS if s.no == 20)
+
+    class Empty:
+        choices = []
+
+    monkeypatch.setattr(shake, 'run_search_wb', lambda *a, **k: Empty())
+    res = shake._run_scenario(sc, ctx)
+    assert res[0].status == '검사불가'

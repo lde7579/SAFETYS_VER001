@@ -32,7 +32,7 @@ def test_clean_run_passes(books, default_settings):
     for name in ('회전율', '단가등급', '회전율등급', '리드타임등급', '점수', '종합점수', '재고등급',
                  '가중평균수요', '수요표준편차', 'LT평균수요', 'LT수요편차', 'Z', '안전재고', 'ROP',
                  '발주판정', '적정재고일수', '안전재고일수', '재고주수', 'DeadRisk', '현재고Z',
-                 '결품확률', '결품위험', '기준간공유값', '기준별재고주수'):
+                 '결품확률', '결품위험', '기준별수요', '기준간공유값', '기준별재고주수'):
         assert name in passed, name
     rop = next(c for c in checks if c.name == 'ROP')
     assert rop.target == '전체' and rop.note == '6 SKU 통과'
@@ -100,9 +100,17 @@ def test_doc_silent_rules_follow_code_rules(books, default_settings):
 
 
 def test_formula_module_independent():
-    src = Path(formula.__file__).read_text(encoding='utf-8')
-    for name in ('inventory_days.calc', 'purchase_master.grade', 'inventory_days.validate'):
-        assert name not in src, name
+    import ast
+    tree = ast.parse(Path(formula.__file__).read_text(encoding='utf-8'))
+    paths = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            paths |= {a.name for a in node.names}
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            paths |= {node.module, *(f'{node.module}.{a.name}' for a in node.names)}
+    banned = {'safety_stock.inventory_days.calc', 'safety_stock.purchase_master.grade',
+              'safety_stock.inventory_days.validate'}
+    assert not paths & banned, paths & banned
 
 
 def test_no_group_label_matches_validate():

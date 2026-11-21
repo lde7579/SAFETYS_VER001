@@ -48,6 +48,9 @@ def _settings(args) -> tuple[Settings | None, str | None]:
         return None, f"--select-weeks 형식이 잘못되었습니다: '{args.select_weeks}' (예: 35-38, 앞 주차 ≤ 뒤 주차)"
     if holdout is None:
         return None, f"--holdout-weeks 형식이 잘못되었습니다: '{args.holdout_weeks}' (예: 39-43, 앞 주차 ≤ 뒤 주차)"
+    if holdout.start < select.stop:  # weight_search CLI와 같은 규칙
+        return None, (f'--holdout-weeks({args.holdout_weeks})는 --select-weeks({args.select_weeks}) 뒤여야 합니다'
+                      '(겹치면 선택 데이터가 검증에 섞임)')
     if select.start <= args.actual_last_week:
         return None, (f'--select-weeks 시작({select.start})은 --actual-last-week({args.actual_last_week})보다 '
                       '뒤여야 합니다(선택 구간 실제 출고가 계산 입력에 섞임)')
@@ -70,16 +73,34 @@ def _meta(args, settings: Settings) -> dict[str, str]:
     }
 
 
+def _guard(layer: int, checks: list[Check], fn, *a):
+    """단계 하나를 돌린다. 예상 밖 예외는 '하네스 실행 오류' 막힘 한 줄로 바꿔 checks에 더하고 None을 돌려준다.
+    InputError는 호출한 쪽이 입력 오류로 다루도록 그대로 올린다."""
+    try:
+        return fn(*a)
+    except InputError:
+        raise
+    except Exception as e:  # noqa: BLE001 - 한 단계의 사고가 판정·보고서를 막지 않게
+        checks.append(Check(layer, '하네스 실행 오류', '-', '막힘', note=f'{type(e).__name__}: {e}'))
+        return None
+
+
 def _run_checks(args, settings: Settings, base_wb, actual_wb) -> tuple[list[Check], dict | None]:
     """겹별 검사를 돌려 (검사 목록, 이번 기준값 스냅샷 또는 None)을 돌려준다."""
-    checks = check_inputs(base_wb, actual_wb, settings)
-    if any(c.status == '막힘' for c in checks):  # 입력이 막혔으면 계산을 건너뛴다
-        return checks, None
+    checks: list[Check] = []
+    inputs = _guard(2, checks, check_inputs, base_wb, actual_wb, settings)
+    if inputs is None or any(c.status == '막힘' for c in inputs):  # 입력이 막혔으면 계산을 건너뛴다
+        return checks + (inputs or []), None
+    checks += inputs
     try:
         run = run_pipeline(base_wb, actual_wb, settings)
     except InputError as e:
         return [*checks, Check(1, '파이프라인 실행', '-', '막힘', note=str(e))], None
-    checks += check_formulas(run, settings) + check_results(run)
+    except Exception as e:  # noqa: BLE001
+        return [*checks, Check(1, '하네스 실행 오류', '-', '막힘', note=f'{type(e).__name__}: {e}')], None
+    checks += _guard(1, checks, check_formulas, run, settings) or []
+    checks += _guard(2, checks, check_results, run) or []
+    search = None
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         (tmp / 'search').mkdir()
@@ -87,26 +108,30 @@ def _run_checks(args, settings: Settings, base_wb, actual_wb) -> tuple[list[Chec
             search = run_search_wb(base_wb, actual_wb, settings, tmp / 'search')
         except InputError as e:
             return [*checks, Check(4, '가중치 탐색 실행', '-', '막힘', note=str(e))], None
+        except Exception as e:  # noqa: BLE001
+            checks.append(Check(4, '하네스 실행 오류', '가중치 탐색', '막힘', note=f'{type(e).__name__}: {e}'))
         if args.skip_shake:
             checks.append(Check(3, SKIPPED_SHAKE, '3겹', '검사불가', note='--skip-shake로 흔들기 검사를 건너뛰었습니다.'))
         else:
             (tmp / 'shake').mkdir()
-            checks += run_shake(base_wb, actual_wb, settings, run, tmp / 'shake')
-    snap = baseline.snapshot(run, search, args.base, args.actual, settings)
+            checks += _guard(3, checks, run_shake, base_wb, actual_wb, settings, run, tmp / 'shake') or []
+    snap = _guard(4, checks, baseline.snapshot, run, search, args.base, args.actual, settings) if search else None
     return checks, snap
 
 
-def main(argv: list[str] | None = None) -> int:
+def _run(argv) -> int:
     args = _parse(argv)
     settings, error = _settings(args)
     if error:
         print(f'입력 오류: {error}')
         return 2
     try:
-        for src in (args.base, args.actual):
-            for dest, name in ((args.out, '결과 파일'), (args.baseline, '기준값 파일')):
+        for dest, name in ((args.out, '결과 파일'), (args.baseline, '기준값 파일')):
+            for src in (args.base, args.actual):
                 if dest.resolve() == src.resolve():
                     raise InputError(f'{name} 경로가 입력 파일과 같습니다: {dest}')
+        if args.out.resolve() == args.baseline.resolve():
+            raise InputError(f'결과 파일과 기준값 파일 경로가 같습니다: {args.out}')
         old = baseline.load(args.baseline)
         base_wb, actual_wb = open_workbook(args.base), open_workbook(args.actual)
         checks, snap = _run_checks(args, settings, base_wb, actual_wb)
@@ -115,7 +140,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     if snap is not None:
-        checks += baseline.compare(old, snap)
+        checks += _guard(4, checks, baseline.compare, old, snap) or []
     result = verdict(checks)
 
     notes = []
@@ -135,6 +160,16 @@ def main(argv: list[str] | None = None) -> int:
     for n in notes:
         print(n)
     return result[1]
+
+
+def main(argv: list[str] | None = None) -> int:
+    try:
+        return _run(argv)
+    except SystemExit:  # argparse의 --help·인자 오류는 그대로 낸다
+        raise
+    except Exception as e:  # noqa: BLE001 - 마지막 방어선: 어떤 사고도 종료 코드 2(막힘)로
+        print(f'하네스 실행 오류: {type(e).__name__}: {e}')
+        return 2
 
 
 if __name__ == '__main__':

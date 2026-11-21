@@ -403,10 +403,11 @@ def _judge_part(part: str, sc: Scenario, ctx: _Context, run: PipelineRun | None,
         blocked = [c for c in check_formulas(run, ctx.settings) if c.status == '막힘']
         before = next(r for r in ctx.original.results if r.inputs.sku == ctx.target)
         after = next(r for r in run.results if r.inputs.sku == ctx.target)
-        d0, d1 = before.bases['가중평균'].demand_week, after.bases['가중평균'].demand_week
+        # 실적 가중치가 0이면 가중평균 수요는 안 바뀌므로, 흔든 입력이 반영됐는지는 실적 평균으로 판단한다
+        d0, d1 = before.actual_mean, after.actual_mean
         changed = d0 != d1
         return (not blocked and changed,
-                f'1겹 막힘 {len(blocked)}건, 가중평균 수요 {d0} → {d1}' + ('' if changed else '(안 바뀜)'))
+                f'1겹 막힘 {len(blocked)}건, 실적 평균 {d0} → {d1}' + ('' if changed else '(안 바뀜)'))
     return False, f"알 수 없는 기대 반응 '{part}'"
 
 
@@ -448,11 +449,18 @@ def _run_cli(sc: Scenario, ctx: _Context, target: str) -> list[Check]:
     ctx.actual_wb.save(actual)
     v = ctx.settings.validation_weeks
     out = io.StringIO()
-    with contextlib.redirect_stdout(out):  # 명령줄 메시지는 하네스 콘솔 대신 note에 남긴다
-        rc = main([str(base), '--actual', str(actual), '-o', str(folder / 'out.xlsx'),
-                   '--actual-last-week', str(v.start), '--validation-weeks', f'{v.start}-{v[-1]}'])
-    return [_check(sc, target, '통과' if rc == 2 else '막힘', actual=f'종료 코드 {rc}',
-                   note=out.getvalue().strip() or None)]
+    # 명령줄 메시지는 하네스 콘솔 대신 note에 남긴다. argparse 오류 등 SystemExit도 이 시나리오 안에서 받는다
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+        try:
+            rc = main([str(base), '--actual', str(actual), '-o', str(folder / 'out.xlsx'),
+                       '--actual-last-week', str(v.start), '--validation-weeks', f'{v.start}-{v[-1]}'])
+        except SystemExit as e:
+            rc = e.code if isinstance(e.code, int) else 1
+    text = out.getvalue().strip()
+    mentioned = '--actual-last-week' in text  # 엉뚱한 이유의 종료 코드 2를 통과로 치지 않는다
+    return [_check(sc, target, '통과' if rc == 2 and mentioned else '막힘',
+                   actual=f'종료 코드 {rc}' + ('' if mentioned else ", 메시지에 '--actual-last-week' 없음"),
+                   note=text or None)]
 
 
 def _run_twice(sc: Scenario, ctx: _Context, target: str) -> list[Check]:
@@ -472,6 +480,8 @@ def _run_search(sc: Scenario, ctx: _Context, target: str) -> list[Check]:
     before = run_search_wb(ctx.base_wb, ctx.actual_wb, ctx.settings, folders[0])
     after = run_search_wb(ctx.base_wb, actual, ctx.settings, folders[1])
     pick = lambda s: [(c.group, c.chosen) for c in s.choices]  # noqa: E731
+    if not before.choices:  # 비교할 선택이 없으면 '같음'이 빈 통과가 된다
+        raise Unverifiable('원본 가중치 탐색에 선택 결과가 없어 비교할 수 없음')
     same_choice = pick(before) == pick(after)
     d = _diffs(ctx.original.results, run_pipeline(ctx.base_wb, actual, ctx.settings).results)
     parts = ['선택 가중치 같음' if same_choice else f'선택 가중치 다름: {pick(before)} → {pick(after)}',
