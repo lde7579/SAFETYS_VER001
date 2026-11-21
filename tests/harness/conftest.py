@@ -3,8 +3,8 @@ import pytest
 from safety_stock.harness.pipeline import Settings
 from safety_stock.inventory_days.calc import CalcSettings
 
-# SKU, 그룹, 품목명, 등급, 실적w, FCSTw, 리드타임(일), 안전재고값, 단가, 기초, 기말, FCST,
-# 리드타임등급, 품질등급, 출고 기준 수량, 메모 여부 대신 값 차이로 등급이 갈리게 한다
+# 튜플 순서: SKU, 그룹, 품목명, 재고등급, 실적w, FCSTw, 리드타임(일), 안전재고 값, 구매단가, 기초재고, 기말재고,
+# FCST, 리드타임등급, 품질등급, 출고 기준 수량(SKU마다 달라 등급·결과가 갈린다)
 _SKUS = [
     ('F1', 'FLT', '필터1', 'A', 0.7, 0.3, 7, 20, 5000, 100, 100, 100, 'A', 'A', 40),
     ('F2', 'FLT', '필터2', 'B', 0.7, 0.3, 14, 30, 2500, 200, 150, 80, 'B', 'A', 25),
@@ -49,5 +49,5 @@ def books(make_wb):
 @pytest.fixture
 def default_settings():
     return Settings(calc=CalcSettings(actual_first_week=1, actual_last_week=34, fcst_weeks=13),
-                    validation_weeks=range(39, 44), select_weeks=range(35, 39),
+                    validation_weeks=range(35, 44), select_weeks=range(35, 39),
                     holdout_weeks=range(39, 44))
