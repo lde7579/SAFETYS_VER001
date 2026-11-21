@@ -108,3 +108,50 @@ def test_no_target_gives_unverifiable(books, default_settings, tmp_path):
     checks = run_shake(base, actual, default_settings, original, tmp_path, only={5, 13, 19})
     status = {c.name.split()[0]: c.status for c in checks if not c.name.endswith(' 격리')}
     assert status == {'#5': '검사불가', '#13': '검사불가', '#19': '통과'}
+
+
+def test_warning_scenario_ignores_preexisting_warning(books, default_settings, tmp_path):
+    base, actual = clone_wb(books[0]), books[1]
+    ws = base['W30 구매마스터']
+    ws.cell(row=_row(ws, 'M2'), column=_col(ws, '구매단가')).value = 'abc'  # 원본에 이미 '글자 칸' 경고(M2)
+    original = run_pipeline(base, actual, default_settings)
+    ctx = shake._Context(base, actual, default_settings, original, tmp_path, pick_target(original))
+
+    def miss(base_wb, actual_wb, sku):
+        ws2 = base_wb['W30 구매마스터']
+        ws2.cell(row=_row(ws2, sku), column=_col(ws2, '구매단가')).value = 5000  # 대상에 글자를 넣지 않음
+
+    fake = Scenario(96, '빗나간 흔들기', '경고:글자 칸', miss)
+    result = next(c for c in shake._run_scenario(fake, ctx) if c.name == '#96 빗나간 흔들기')
+    assert result.status == '막힘' and '새 경고 0건' in result.actual
+    # 진짜 14번은 대상 칸의 새 경고로 통과
+    real = run_shake(base, actual, default_settings, original, tmp_path, only={14})
+    assert real[0].status == '통과' and 'E2' in real[0].actual
+
+
+def _blank_future_cols(base, weeks):
+    ws = base['Sales_WMS 출고']
+    for w in weeks:
+        ws.cell(row=1, column=ws.max_column + 1).value = f'WK{w}'  # 제목만 있고 값은 빈 열
+
+
+def test_future_weeks_blank_falls_back_to_big_value(books, default_settings, tmp_path):
+    base, actual = clone_wb(books[0]), books[1]
+    _blank_future_cols(base, (35, 36))
+    mutated = clone_wb(base)
+    shake._double_future(default_settings)(mutated, actual, None)
+    ws = mutated['Sales_WMS 출고']
+    col = _col(ws, 'WK35')
+    assert ws.cell(row=2, column=col).value == 1e6
+    original = run_pipeline(base, actual, default_settings)
+    checks = run_shake(base, actual, default_settings, original, tmp_path, only={21})
+    assert all(c.status == '통과' for c in checks)
+
+
+def test_holdout_weeks_absent_unverifiable(books, default_settings, tmp_path):
+    from dataclasses import replace
+    settings = replace(default_settings, holdout_weeks=range(50, 55))  # 실제 출고 파일에 없는 주차
+    base, actual = books
+    original = run_pipeline(base, actual, settings)
+    checks = run_shake(base, actual, settings, original, tmp_path, only={20})
+    assert len(checks) == 1 and checks[0].status == '검사불가' and 'holdout' in checks[0].note

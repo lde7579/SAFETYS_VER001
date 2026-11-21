@@ -95,12 +95,20 @@ def _actual_weeks(settings: Settings, weeks: dict[int, int]) -> list[int]:
     return [col for w, col in sorted(weeks.items()) if c.actual_first_week <= w <= c.actual_last_week]
 
 
-def _scale(ws, rows, cols, factor: float):
+class Unverifiable(Exception):
+    """흔들기가 실제로 아무 값도 바꾸지 못해 검사할 수 없음(→ 검사불가)."""
+
+
+def _scale(ws, rows, cols, factor: float) -> int:
+    """숫자 칸에 factor를 곱하고, 값이 실제로 바뀐 칸 수를 돌려준다(0은 곱해도 그대로라 세지 않는다)."""
+    changed = 0
     for r in rows:
         for c in cols:
             n = to_number(ws.cell(row=r, column=c).value)
             if n is not None:
                 ws.cell(row=r, column=c).value = n * factor
+                changed += n * factor != n
+    return changed
 
 
 # ---------- 시나리오별 바꾸기 (settings가 필요한 것은 run_shake가 묶어 준다) ----------
@@ -216,8 +224,10 @@ def _shuffle_master(base, actual, sku):
 def _double_holdout(settings):
     def mutate(base, actual, sku):
         ws, hrow, _, weeks = _sales(actual)
-        _scale(ws, range(hrow + 1, ws.max_row + 1),
-               [weeks[w] for w in settings.holdout_weeks if w in weeks], 2)
+        cols = [weeks[w] for w in settings.holdout_weeks if w in weeks]
+        if not _scale(ws, range(hrow + 1, ws.max_row + 1), cols, 2):
+            raise Unverifiable(f'holdout 주차({settings.holdout_weeks.start}~{settings.holdout_weeks[-1]})에 '
+                               f'바꿀 출고 값이 없음(있는 주차 열 {len(cols)}개)')
     return mutate
 
 
@@ -226,11 +236,13 @@ def _double_future(settings):
         ws, hrow, sku_col, weeks = _sales(base)
         last = settings.calc.actual_last_week
         future = [col for w, col in weeks.items() if w > last]
-        if future:
-            _scale(ws, range(hrow + 1, ws.max_row + 1), future, 2)
+        if _scale(ws, range(hrow + 1, ws.max_row + 1), future, 2):
             return
-        col = ws.max_column + 1  # 뒤 주차 열이 없으면 새로 만들어 큰 값을 넣는다
-        ws.cell(row=hrow, column=col).value = f'WK{last + 1:02d}'
+        # 뒤 주차 열이 없거나 모두 비어(0) 바뀐 값이 없으면 WK{last+1} 열(없으면 새로 만듦)에 큰 값을 넣는다
+        col = weeks.get(last + 1)
+        if col is None:
+            col = ws.max_column + 1
+            ws.cell(row=hrow, column=col).value = f'WK{last + 1:02d}'
         for r in range(hrow + 1, ws.max_row + 1):
             if norm_sku(ws.cell(row=r, column=sku_col).value) is not None:
                 ws.cell(row=r, column=col).value = 1e6
@@ -303,6 +315,18 @@ class _Context:
     original: PipelineRun
     tmp_dir: Path
     target: str | None
+    _warnings: list[Check] | None = None
+
+    def original_warnings(self) -> list[Check]:
+        """원본 통합문서의 2겹 경고(한 번만 계산해 둔다)."""
+        if self._warnings is None:
+            self._warnings = [c for c in check_inputs(self.base_wb, self.actual_wb, self.settings)
+                              if c.status == '경고']
+        return self._warnings
+
+
+def _warn_key(c: Check) -> tuple:
+    return c.name, c.target, c.actual
 
 
 def _flat(res: SkuResult, *, isolation: bool, rank_affecting: bool) -> dict:
@@ -354,9 +378,13 @@ def _judge_part(part: str, sc: Scenario, ctx: _Context, run: PipelineRun | None,
     if part == '입력오류':
         return (True, f'InputError: {err}') if err else (False, '오류 없이 계산됨')
     if part.startswith('경고:'):
+        # 원본에 이미 있던 같은 이름 경고로 통과하지 않도록, 사본에서 새로 생긴 경고(이름·대상·값 기준)만 센다
         name = part[3:]
-        hits = [c for c in check_inputs(*books, ctx.settings) if c.name == name and c.status == '경고']
-        return bool(hits), f"2겹 '{name}' 경고 {len(hits)}건" + (f'({hits[0].target})' if hits else '')
+        before = {_warn_key(c) for c in ctx.original_warnings() if c.name == name}
+        hits = [c for c in check_inputs(*books, ctx.settings)
+                if c.name == name and c.status == '경고' and _warn_key(c) not in before]
+        return bool(hits), (f"2겹 '{name}' 새 경고 {len(hits)}건" + (f'({hits[0].target})' if hits else '')
+                            + (f', 원본에 있던 같은 경고 {len(before)}건 제외' if before else ''))
     if err:
         return False, f'InputError: {err}'
     if part.startswith('메모:'):
@@ -439,9 +467,9 @@ def _run_search(sc: Scenario, ctx: _Context, target: str) -> list[Check]:
     folders = [tmp / f'shake_{sc.no}_원본', tmp / f'shake_{sc.no}_흔듦']
     for f in folders:
         f.mkdir(parents=True, exist_ok=True)
-    before = run_search_wb(ctx.base_wb, ctx.actual_wb, ctx.settings, folders[0])
     actual = clone_wb(ctx.actual_wb)
-    sc.mutate(ctx.base_wb, actual, ctx.target)
+    sc.mutate(ctx.base_wb, actual, ctx.target)  # 바꿀 값이 없으면 탐색 전에 검사불가로 끝낸다
+    before = run_search_wb(ctx.base_wb, ctx.actual_wb, ctx.settings, folders[0])
     after = run_search_wb(ctx.base_wb, actual, ctx.settings, folders[1])
     pick = lambda s: [(c.group, c.chosen) for c in s.choices]  # noqa: E731
     same_choice = pick(before) == pick(after)
@@ -461,6 +489,8 @@ def _run_scenario(sc: Scenario, ctx: _Context) -> list[Check]:
         return [_check(sc, '-', '검사불가', note='메모 없는 대상 SKU가 없음')]
     try:
         return _RUNNERS[sc.kind](sc, ctx, target)
+    except Unverifiable as e:
+        return [_check(sc, target, '검사불가', note=str(e))]
     except Exception as e:  # noqa: BLE001 - 시나리오 하나의 사고가 나머지를 막지 않게
         return [_check(sc, target, '막힘', actual='예상 밖 예외', note=f'{type(e).__name__}: {e}')]
 
