@@ -29,6 +29,10 @@ DEAD_AT, SLOW_AT = 27, 13
 HIGH_AT, MID_AT = 0.5, 0.3
 
 BASES = ('가중평균', '실적기준', 'FCST기준')
+VALIDATION_BASES = ('기존수기', *BASES)
+# 검증 행의 그룹 None 표시값과 계산대상없음 메모(validate.py와 같은 값. 독립성을 위해 복사하고 테스트가 같은지 확인한다)
+NO_GROUP = '미분류'
+NOT_CALCULATED = '계산대상없음'
 # 실적·FCST기준이 가중평균과 같아야 하는 값(문서 §2(5): ROP·안전재고는 SKU당 하나)
 SHARED_FIELDS = {
     'LT평균수요': 'lt_demand', 'LT수요편차': 'lt_sigma', 'Z': 'z', '안전재고': 'safety_stock',
@@ -225,7 +229,8 @@ def _same(expected, actual) -> bool:
         return expected is None and actual is None
     if isinstance(expected, (int, float)) and isinstance(actual, (int, float)) \
             and not isinstance(expected, bool) and not isinstance(actual, bool):
-        return math.isclose(expected, actual, rel_tol=TOL, abs_tol=TOL)
+        # 허용오차: |a-b| <= 1e-9 + 1e-9*|b| (b = 계산 코드 값)
+        return abs(expected - actual) <= TOL + TOL * abs(actual)
     return expected == actual
 
 
@@ -315,9 +320,62 @@ def _check_results(col: _Collector, run: PipelineRun, settings: Settings, grades
                     note='현재고 ÷ 그 기준 주수요(README 규칙)')
 
 
+def _expected_metrics(rows) -> dict[tuple[str, str], tuple]:
+    """검증 행에서 (범위, 기준) -> (수요 SKU 수, WAPE, 편향, LT SKU 수, 방어율)을 다시 합산한다."""
+    groups: list[str] = []
+    for r in rows:
+        g = r.group or NO_GROUP
+        if r.memo != NOT_CALCULATED and g not in groups:  # 계산대상없음 행만으로 그룹을 만들지 않는다
+            groups.append(g)
+    common_demand = [r for r in rows if all(r.checks[b].error_week is not None for b in BASES)]
+    common_lt = [r for r in rows if all(r.checks[b].covered is not None for b in VALIDATION_BASES)]
+    scopes = [('전체', rows, rows), ('공통', common_demand, common_lt)]
+    for g in groups:
+        scopes.append((g, [r for r in common_demand if (r.group or NO_GROUP) == g],
+                       [r for r in common_lt if (r.group or NO_GROUP) == g]))
+    out = {}
+    for scope, demand_rows, lt_rows in scopes:
+        for b in VALIDATION_BASES:
+            pairs = [(r.checks[b].error_week, r.actual_week_avg) for r in demand_rows
+                     if r.checks[b].error_week is not None and r.actual_week_avg is not None]
+            total = sum(a for _, a in pairs)
+            wape = bias = None
+            if pairs and total != 0:
+                wape = sum(abs(e) for e, _ in pairs) / total
+                bias = sum(e for e, _ in pairs) / total
+            flags = [r.checks[b].covered for r in lt_rows if r.checks[b].covered is not None]
+            out[(scope, b)] = (len(pairs), wape, bias, len(flags),
+                               sum(1 for f in flags if f) / len(flags) if flags else None)
+    return out
+
+
+def check_metrics(run: PipelineRun) -> list[Check]:
+    """검증 요약 지표(WAPE·편향·결품방어율·SKU수)를 검증 행에서 다시 합산해 run.metrics와 맞춘다."""
+    names = ('WAPE', '편향', '결품방어율', 'SKU수')
+    col = _Collector(names)
+    expected = _expected_metrics(run.validation)
+    actual = {(m.scope, m.basis): m for m in run.metrics}
+    for key, (n_d, wape, bias, n_l, cov) in expected.items():
+        target = f'{key[0]}/{key[1]}'
+        m = actual.get(key)
+        if m is None:
+            for name in names:
+                col.fails[name].append(Check(LAYER, name, target, '막힘', note='검증 요약에 이 범위·기준이 없음'))
+            continue
+        col.compare('WAPE', target, [(None, wape, m.wape)])
+        col.compare('편향', target, [(None, bias, m.bias)])
+        col.compare('결품방어율', target, [(None, cov, m.coverage)])
+        col.compare('SKU수', target, [('수요', n_d, m.n_demand), ('LT', n_l, m.n_lt)])
+    for key in actual.keys() - expected.keys():
+        for name in names:
+            col.fails[name].append(Check(LAYER, name, f'{key[0]}/{key[1]}', '막힘',
+                                         note='행에서 다시 만든 범위에 없는 요약 줄'))
+    return col.checks()
+
+
 def check_formulas(run: PipelineRun, settings: Settings) -> list[Check]:
     """1겹 검사 줄 목록. 문서 산식과 다르면 막힘, 비교할 결과가 없으면 검사불가."""
     col = _Collector((*GRADE_ITEMS, *RESULT_ITEMS))
     grades = _check_grades(col, run)
     _check_results(col, run, settings, grades)
-    return col.checks()
+    return [*col.checks(), *check_metrics(run)]

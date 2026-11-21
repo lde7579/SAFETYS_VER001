@@ -103,3 +103,57 @@ def test_formula_module_independent():
     src = Path(formula.__file__).read_text(encoding='utf-8')
     for name in ('inventory_days.calc', 'purchase_master.grade', 'inventory_days.validate'):
         assert name not in src, name
+
+
+def test_no_group_label_matches_validate():
+    from safety_stock.inventory_days import validate
+    assert formula.NO_GROUP == validate._NO_GROUP
+    assert formula.NOT_CALCULATED == validate.NOT_CALCULATED
+
+
+def test_sku_not_in_master_recomputed(books, default_settings):
+    base_wb, actual_wb = books
+    base_wb = clone_wb(base_wb)
+    # 구매마스터에는 없고 출고·FCST·현재고·보정계수 시트에만 있는 SKU
+    base_wb['Sales_WMS 출고'].append(['X1', *[10 + (i % 3) for i in range(34)]])
+    base_wb['0824_02 SCM FCST'].append(['X1', None, *([12] * 13)])
+    base_wb['0824_01 현재고'].append(['X1', 50])
+    for sheet in ('Summary_가중평균수요기준', 'Summary_실적기준', 'Summary_FCST기준'):
+        base_wb[sheet].append(['X1', 1, 1.2])
+    run = run_pipeline(base_wb, actual_wb, default_settings)
+    x1 = next(r for r in run.results if r.inputs.sku == 'X1')
+    assert not x1.inputs.in_master
+    assert x1.bases['실적기준'].demand_week is not None
+    assert x1.bases['실적기준'].stock_weeks is not None
+    checks = check_formulas(run, default_settings)
+    assert _bad(checks) == []
+
+
+def _metric_idx(run, scope, basis):
+    return next(i for i, m in enumerate(run.metrics) if m.scope == scope and m.basis == basis)
+
+
+def test_metrics_recomputed_pass(books, default_settings):
+    run = run_pipeline(*books, default_settings)
+    checks = check_formulas(run, default_settings)
+    assert _bad(checks) == []
+    passed = {c.name for c in checks if c.status == '통과'}
+    for name in ('WAPE', '편향', '결품방어율', 'SKU수'):
+        assert name in passed, name
+
+
+def test_tampered_wape_blocked(books, default_settings):
+    run = run_pipeline(*books, default_settings)
+    i = _metric_idx(run, '전체', '가중평균')
+    metrics = list(run.metrics)
+    metrics[i] = replace(metrics[i], wape=metrics[i].wape + 0.01)
+    checks = check_formulas(replace(run, metrics=metrics), default_settings)
+    assert any(c.name == 'WAPE' and c.status == '막힘' for c in checks)
+
+
+def test_missing_scope_blocked(books, default_settings):
+    run = run_pipeline(*books, default_settings)
+    i = _metric_idx(run, '공통', '실적기준')
+    metrics = [m for j, m in enumerate(run.metrics) if j != i]
+    checks = check_formulas(replace(run, metrics=metrics), default_settings)
+    assert any(c.layer == 1 and c.status == '막힘' and '공통' in c.target for c in checks)
