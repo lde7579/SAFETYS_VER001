@@ -1,4 +1,4 @@
-"""재고등급 자동 산출: 백분위 기반 단가·회전율 등급, 점수 합산, 종합 백분위 등급."""
+"""재고등급 자동 산출: 백분위 기반 단가·회전율·리드타임 등급, 점수 합산, 종합 백분위 등급."""
 import math
 from dataclasses import dataclass
 
@@ -7,7 +7,8 @@ from safety_stock.purchase_master.model import PurchaseMasterRow, normalize_grad
 # 백분위 경계: 이 값 이상이면 A, 두 번째 값 이상이면 B, 그 외 C
 GRADE_CUTS = (0.75, 0.26)
 SCORES = {'price': {'A': 5, 'B': 3, 'C': 1}, 'turnover': {'A': 10, 'B': 5, 'C': 1},
-          'lt': {'A': 5, 'B': 3, 'C': 1}, 'quality': {'A': 5, 'B': 3, 'C': 0}}
+          # 품질 C는 산식 문서(docs/safety-stock-formulas.md §1(4))대로 1점(기존 엑셀 화면은 0점)
+          'lt': {'A': 5, 'B': 3, 'C': 1}, 'quality': {'A': 5, 'B': 3, 'C': 1}}
 
 
 def percentrank_inc(values: list[float], x: float) -> float:
@@ -58,11 +59,16 @@ def compute_grades(rows: list[PurchaseMasterRow]) -> dict[str, GradeResult]:
     prices = [r.price for r in rows if r.price is not None]
     turns = {r.sku: turnover(r.fcst_qty, r.begin_stock, r.end_stock) for r in rows}
     turn_values = [t for t in turns.values() if t is not None]
+    # 리드타임 등급은 산식 문서 §1(2)대로 리드타임(일)을 전체 제품과 비교한 백분위로 정한다
+    lt_days = [r.lead_time_days for r in rows if r.lead_time_days is not None and r.lead_time_days > 0]
 
     partial = {}
     for r in rows:
-        lt, q = normalize_grade(r.lt_grade), normalize_grade(r.quality_grade)
-        reasons = [msg for ok, msg in ((r.price is not None, '구매단가없음'), (lt, '리드타임등급없음'),
+        has_lt = r.lead_time_days is not None and r.lead_time_days > 0
+        lt = grade_from_rank(percentrank_inc(lt_days, r.lead_time_days)) if has_lt else None
+        # 품절이력은 원본 값이 없어 구매마스터의 입력 등급을 쓴다
+        q = normalize_grade(r.quality_grade)
+        reasons = [msg for ok, msg in ((r.price is not None, '구매단가없음'), (lt, '리드타임없음'),
                                         (q, '품질등급없음')) if not ok]
         price_rank = percentrank_inc(prices, r.price) if r.price is not None else None
         price_grade = grade_from_rank(price_rank) if price_rank is not None else None

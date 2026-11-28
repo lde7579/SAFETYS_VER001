@@ -166,12 +166,18 @@ def test_virtual_supplement_real(tmp_path):
     wb = openpyxl.load_workbook(out, data_only=True)
     base = load_base(wb)
     assert len(base.pm) == 116
-    assert {grade_verdict(r, base.grades[r.sku]) for r in base.pm.values()} == {'일치'}
+    # 리드타임 등급은 리드타임(일) 백분위로 계산하므로, 리드타임 값이 없는 SKU는 등급산출불가로 남는다
+    ungradable = {s for s, g in base.grades.items() if g.grade is None}
+    assert ungradable == {'FLTACPP240WH'}
+    assert {grade_verdict(r, base.grades[r.sku]) for r in base.pm.values() if r.sku not in ungradable} == {'일치'}
     rows = compare_with_excel(base.results(CalcSettings()), base.summaries)
-    # 수요 0인 SKU는 일수 계산식이 0으로 나눠져 계산·엑셀 모두 빈 칸(엑셀값없음, 채울 값 자체가 없다)
+    # 수요 0인 SKU는 일수 계산식이 0으로 나눠져 계산·엑셀 모두 빈 칸(엑셀값없음, 채울 값 자체가 없다).
+    # 현재고 시트에 없는 SKU(MATQM730RZOM, MATQH530RKBE)는 현재고도 채울 값이 없다
+    no_onhand = {'MATQM730RZOM', 'MATQH530RKBE'}
     assert {r.status for r in rows} <= {'일치', '계산값없음', '엑셀값없음'}
-    assert all(r.calc is None and r.field in ('target_days', 'ss_days') for r in rows if r.status == '엑셀값없음')
-    assert {r.sku for r in rows if r.status == '계산값없음'} == {'FLTACPP240WH', 'FLTACL140PWH'}
+    assert all(r.calc is None and (r.field in ('target_days', 'ss_days') or (r.field == 'onhand' and r.sku in no_onhand))
+               for r in rows if r.status == '엑셀값없음')
+    assert {r.sku for r in rows if r.status == '계산값없음'} == {'FLTACPP240WH', 'FLTACL140PWH'} | no_onhand
 
 
 def test_weight_search_real():

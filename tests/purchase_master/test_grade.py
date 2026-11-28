@@ -5,9 +5,14 @@ from safety_stock.purchase_master.grade import (
 from safety_stock.purchase_master.model import PurchaseMasterRow
 
 
+# 리드타임 등급은 리드타임(일) 백분위로 계산한다. 테스트에서는 등급 문자로 쓰고 일수로 바꾼다
+# (세 행 이상이면 30일이 상위, 7일이 하위가 되도록 큰 간격을 둔다)
+_LT_DAYS = {'A': 60, 'B': 30, 'C': 7}
+
+
 def _row(sku, price=None, b=None, e=None, f=None, lt=None, q=None, **excel):
     """등급 산출 테스트용 PurchaseMasterRow 생성 도우미."""
-    return PurchaseMasterRow(sku, None, None, excel.pop('grade', None), None, None, None, None,
+    return PurchaseMasterRow(sku, None, None, excel.pop('grade', None), None, None, _LT_DAYS.get(lt), None,
                              price=price, begin_stock=b, end_stock=e, fcst_qty=f,
                              lt_grade=lt, quality_grade=q, **excel)
 
@@ -37,7 +42,8 @@ def test_compute_grades_scores_and_zero_turnover():
     assert list(g) == ['A', 'B', 'C']
     assert (g['C'].turnover, g['C'].turnover_grade) == (None, 'C')
     assert g['A'].scores == (5, 10, 5, 5) and g['A'].total == 25 and g['A'].grade == 'A'
-    assert g['B'].scores == (3, 1, 3, 0) and g['B'].total == 7   # 회전율 배열은 A,B 두 개 → B 0.0 → C
+    # 회전율 배열은 A,B 두 개 → B 0.0 → C · 품질 C는 산식 문서대로 1점
+    assert g['B'].scores == (3, 1, 3, 1) and g['B'].total == 8
     assert g['C'].grade == 'C'
 
 

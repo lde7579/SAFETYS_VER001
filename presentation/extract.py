@@ -17,7 +17,7 @@ import statistics
 import subprocess
 import sys
 from collections import Counter, defaultdict
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 
 import openpyxl
@@ -96,6 +96,10 @@ def grades(path: Path) -> dict:
     return {
         'total': len(rows),
         'match': sum(r['판정'] == '일치' for r in rows),
+        # 재고등급 글자(A/B/C)만 엑셀과 같은 행 수(판정은 단가·회전율 등급·종합까지 비교)
+        'letter_match': sum(r['재고등급'] is not None and r['재고등급'] == r['엑셀재고등급'] for r in rows),
+        'changed': sum(r['재고등급'] is not None and r['엑셀재고등급'] is not None and r['재고등급'] != r['엑셀재고등급'] for r in rows),
+        'lt_dist': {g: sum(r['리드타임등급'] == g for r in rows) for g in 'ABC'},
         'verdicts': dict(Counter(r['판정'] for r in rows)),
         'dist': {g: sum(r['재고등급'] == g for r in rows) for g in 'ABC'},
         'not_computable': sum(1 for r in rows if (r['메모'] or '').startswith('등급산출불가')),
@@ -282,6 +286,9 @@ def supplement_changes() -> dict | None:
     """기준 파일의 보완내역 시트: 확인되지 않은 빈 칸을 산식·다른 시트 값으로 역산해 채운 칸 수."""
     if not BASE_BOOK.exists():
         return None
+    # 보완 전 원본처럼 보완내역 시트가 없으면 역산한 칸이 없는 것으로 본다
+    if '보완내역' not in openpyxl.load_workbook(BASE_BOOK, read_only=True).sheetnames:
+        return None
     rows = sheet_rows(BASE_BOOK, '보완내역')
     require_columns(rows, ['시트', '셀', '넣은 값', '근거'], '보완내역')
     by_sheet = Counter(r['시트'] for r in rows)
@@ -298,15 +305,115 @@ def supplement_changes() -> dict | None:
     }
 
 
-def test_count() -> int | None:
-    """자동 테스트 개수(pytest --collect-only). 세지 못하면 None."""
+def stock_status(calc: list[dict]) -> dict:
+    """가중평균 기준 재고 상태·결품 위험(산식 문서 §2(1)(2)(3)(7)) 분포와 결품확률 상위 SKU."""
+    rows = [r for r in calc if r.get('가중평균_DeadRisk') is not None or r.get('가중평균_결품위험') is not None]
+    weeks = [r['가중평균_재고주수'] for r in calc if r.get('가중평균_재고주수') is not None]
+    probs = [r for r in calc if r.get('가중평균_결품확률') is not None]
+    ranked = sorted(probs, key=lambda r: -r['가중평균_결품확률'])
+    top = ranked[:5]
+    # 5위와 결품확률이 같아 표에서 빠진 SKU 수(동률)
+    ties = sum(1 for r in ranked[5:] if top and r['가중평균_결품확률'] == top[-1]['가중평균_결품확률'])
+    # 현재고가 엑셀과 다른 SKU(표에 * 표시)
+    onhand_diff = {r['SKU'] for r in sheet_rows(RESULT, '엑셀대조')
+                   if r['기준'] == '가중평균' and r['필드'] == '현재고' and r['상태'] == '불일치'}
+    # 수요 0인데 재고가 있는 SKU: 재고주수를 계산할 수 없어(0으로 나눔) Dead Risk가 비지만 사실상 악성 재고 후보
+    zero_stock = [r for r in calc if r.get('가중평균_수요') == 0 and (r.get('현재고') or 0) > 0]
+    # 현재고 시트에 없는 SKU(현재고 빈 칸): 결품확률을 계산하지 않음
+    no_onhand = sum(1 for r in calc if r.get('현재고') is None and r.get('가중평균_수요'))
+    high = [r for r in calc if r.get('가중평균_결품위험') == 'High']
+    return {
+        'ties': ties,
+        # 결품 위험 High 중 현재고가 엑셀과 다른(원본 미확인) SKU 수
+        'high_onhand_diff': sum(r['SKU'] in onhand_diff for r in high),
+        'n_with_demand': sum(1 for r in calc if r.get('가중평균_수요')),
+        'zero_demand_stock': len(zero_stock),
+        'zero_demand_qty': sum(r['현재고'] for r in zero_stock),
+        'no_onhand': no_onhand,
+        'order_needed': sum(r.get('가중평균_발주') == '발주필요' for r in calc),
+        'n_dead': sum(r.get('가중평균_DeadRisk') is not None for r in calc),
+        'n_risk': len(probs),
+        'dead': {k: sum(r.get('가중평균_DeadRisk') == k for r in calc) for k in ('Dead', 'Slow', 'Normal')},
+        'risk': {k: sum(r.get('가중평균_결품위험') == k for r in calc) for k in ('High', 'Mid', 'Low')},
+        'weeks_median': statistics.median(weeks) if weeks else None,
+        'high_order': sum(r.get('가중평균_결품위험') == 'High' and r.get('가중평균_발주') == '발주필요' for r in calc),
+        'dead_skus': [{'sku': r['SKU'], 'group': r['품목그룹'], 'weeks': r['가중평균_재고주수']}
+                      for r in sorted(calc, key=lambda r: -(r.get('가중평균_재고주수') or 0))
+                      if r.get('가중평균_DeadRisk') == 'Dead'][:5],
+        'top': [{'sku': r['SKU'], 'group': r['품목그룹'], 'prob': r['가중평균_결품확률'], 'z': r['가중평균_현재고Z'],
+                 'onhand': r['현재고'], 'lt_demand': r['가중평균_LT평균수요'], 'order': r['가중평균_발주'],
+                 'onhand_diff': r['SKU'] in onhand_diff} for r in top],
+        'covered_rows': len(rows),
+    }
+
+
+def stockout_excel_check(calc: list[dict]) -> dict | None:
+    """가중평균 결품확률을 기준 파일 Summary_가중평균수요기준의 첫 '결품확률' 열과 대조한다.
+
+    수요·현재고·LT평균수요·LT수요편차가 엑셀대조에서 모두 '일치'인 SKU만 비교한다(입력이 같아야 공정).
+    허용오차는 1%p.
+    """
+    if not BASE_BOOK.exists():
+        return None
+    wb = openpyxl.load_workbook(BASE_BOOK, read_only=True, data_only=True)
+    sheet = 'Summary_가중평균수요기준'
+    if sheet not in wb.sheetnames:
+        return None
+    rows = list(wb[sheet].iter_rows(values_only=True))
+    hi = next((i for i, r in enumerate(rows[:10]) if r and 'SKU' in r and '결품확률' in r), None)
+    if hi is None:
+        return None
+    head = rows[hi]
+    sku_i, prob_i = head.index('SKU'), head.index('결품확률')
+    excel = {r[sku_i]: r[prob_i] for r in rows[hi + 1:] if r and r[sku_i]}
+    need = {'수요', '현재고', 'LT평균수요', 'LT수요편차'}
+    ok_fields: dict[str, set] = defaultdict(set)
+    for r in sheet_rows(RESULT, '엑셀대조'):
+        if r['기준'] == '가중평균' and r['필드'] in need and r['상태'] == '일치':
+            ok_fields[r['SKU']].add(r['필드'])
+    n = match = 0
+    for r in calc:
+        e, c = excel.get(r['SKU']), r.get('가중평균_결품확률')
+        if ok_fields.get(r['SKU']) != need or c is None or not isinstance(e, (int, float)):
+            continue
+        n += 1
+        match += abs(c - (e / 100 if e > 1 else e)) <= 0.01
+    return {'n': n, 'match': match}
+
+
+def excel_compare(path: Path) -> dict:
+    """엑셀대조 시트: 가중평균 기준 SKU 판정(일치/불일치/비교불가)별 SKU 수와 가중평균 현재고 차이 행 수.
+
+    'SKU판정' 열은 (기준, SKU) 단위 판정이므로 가중평균 기준 행만 써서 SKU당 하나로 센다.
+    """
+    rows = sheet_rows(path, '엑셀대조')
+    require_columns(rows, ['SKU', '기준', '필드', '상태', 'SKU판정'], '엑셀대조')
+    verdict = {r['SKU']: r['SKU판정'] for r in rows if r['기준'] == '가중평균'}
+    counts = Counter(verdict.values())
+    return {
+        'source': rel(path) + ' › 엑셀대조',
+        'total': len(verdict),
+        'match': counts.get('일치', 0),
+        'mismatch': counts.get('불일치', 0),
+        'compared': counts.get('일치', 0) + counts.get('불일치', 0),
+        'onhand_diff': sum(r['기준'] == '가중평균' and r['필드'] == '현재고' and r['상태'] == '불일치' for r in rows),
+    }
+
+
+def test_count() -> dict | None:
+    """이 환경에서 pytest를 실행해 통과·건너뜀 수를 센다. 실패가 있거나 세지 못하면 None."""
     try:
-        out = subprocess.run([sys.executable, '-m', 'pytest', '--collect-only', '-q'], cwd=ROOT,
-                             capture_output=True, text=True, encoding='utf-8', timeout=300).stdout
+        out = subprocess.run([sys.executable, '-m', 'pytest', '-q', '-p', 'no:cacheprovider'], cwd=ROOT,
+                             capture_output=True, text=True, encoding='utf-8', timeout=600).stdout
     except (OSError, subprocess.SubprocessError):
         return None
-    m = re.search(r'(\d+) tests? collected', out)
-    return int(m.group(1)) if m else None
+    if re.search(r'\d+ failed', out):
+        return None
+    m = re.search(r'(\d+) passed', out)
+    if not m:
+        return None
+    s = re.search(r'(\d+) skipped', out)
+    return {'passed': int(m.group(1)), 'skipped': int(s.group(1)) if s else 0}
 
 
 def holdout_actuals() -> dict[str, float]:
@@ -404,10 +511,11 @@ def main() -> None:
     g = grades(RESULT)
 
     data = {
-        'generated': date.today().isoformat(),
+        'generated': datetime.now().strftime('%Y-%m-%d %H:%M'),
         'sources': {'result': rel(RESULT), 'base_book': rel(BASE_BOOK), 'search': rel(args.search)},
         'criteria': crit,
-        'run_date': str(crit.get('실행 시각', ''))[:10],
+        # 년월일시분(YYYY-MM-DD HH:MM)까지 남긴다
+        'run_date': str(crit.get('실행 시각', ''))[:16],
         'grades': g,
         'metrics': metrics(RESULT),
         'days': days_distribution(calc),
@@ -415,6 +523,9 @@ def main() -> None:
         'counter_case': counter_case(calc, val),
         'safety': safety_distribution(calc),
         'supplement': supplement_changes(),
+        'excel': excel_compare(RESULT),
+        'stock': stock_status(calc),
+        'stock_check': stockout_excel_check(calc),
         'validation': validation_counts(val_rows, calc),
         'top': top_contributors(val_rows),
         'group_sums': group_sums(calc, val),

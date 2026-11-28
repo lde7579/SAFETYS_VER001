@@ -16,7 +16,8 @@ def _label(weeks: range) -> str:
 
 def _meta(base: Path, actual: Path, select: range, holdout: range, full: range) -> dict[str, str]:
     return {
-        '실행 시각': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+        # 생성 일시는 년월일시분까지 표기한다
+        '실행 시각': datetime.now().strftime('%Y-%m-%d %H:%M'),
         '기준 파일': base.name,
         '실제 출고 파일': actual.name,
         '선택 구간': f'{_label(select)} 실제 출고로 가중치를 고른다',

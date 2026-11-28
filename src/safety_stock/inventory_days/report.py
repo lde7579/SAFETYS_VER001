@@ -47,6 +47,9 @@ _BASIS_COLS = [
     ('Z', 'z', '0.000'), ('안전재고', 'safety_stock', QTY), ('ROP', 'rop', QTY),
     ('적정재고일수', 'target_days', DAYS), ('안전재고일수', 'ss_days', DAYS),
     ('현재고일수', 'onhand_days', DAYS), ('발주', 'order', None),
+    # 산식 문서 §2(1)(2)(3)(7) 재고 상태·위험도
+    ('재고주수', 'stock_weeks', DAYS), ('DeadRisk', 'dead_risk', None),
+    ('현재고Z', 'onhand_z', '0.000'), ('결품확률', 'stockout_prob', PCT), ('결품위험', 'stockout_risk', None),
 ]
 _COMMON_COLS = [
     ('SKU', lambda i, r: i.sku, None), ('품목그룹', lambda i, r: i.group, None),
@@ -197,7 +200,8 @@ def run(base: Path, actual: Path, out: Path, settings: CalcSettings, validation_
     used_labels = fcst.week_labels[:max(settings.fcst_weeks, 0)]
     fcst_range = f'{used_labels[0]}~{used_labels[-1]}' if used_labels else '주차 없음'
     meta = {
-        '실행 시각': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+        # 생성 일시는 년월일시분까지 표기한다
+        '실행 시각': datetime.now().strftime('%Y-%m-%d %H:%M'),
         '기준 파일': base.name,
         '실제 출고 파일': actual.name,
         '실적 주차': f'WK{settings.actual_first_week:02d}~WK{settings.actual_last_week:02d}',
@@ -209,18 +213,27 @@ def run(base: Path, actual: Path, out: Path, settings: CalcSettings, validation_
         '가중평균 σ': '실적σ×실적가중치 + FCSTσ×FCST가중치',
         '실적기준 수요': '실적평균×보정계수',
         'FCST기준 수요': 'FCST평균×보정계수',
-        '재고등급': '단가·회전율 PERCENTRANK.INC(소수 3자리 내림) ≥0.75 A, ≥0.26 B, 그 외 C(회전율 분모 0이면 C). '
-                '점수 단가 A5/B3/C1·회전율 A10/B5/C1·리드타임 A5/B3/C1·품질 A5/B3/C0, 종합 백분위로 같은 경계. '
-                '리드타임·품질 등급은 입력값. 계산 등급을 Z값에 사용',
+        '재고등급': '단가·회전율·리드타임(일) PERCENTRANK.INC(소수 3자리 내림) ≥0.75 A, ≥0.26 B, 그 외 C(회전율 분모 0이면 C). '
+                '점수 단가 A5/B3/C1·회전율 A10/B5/C1·리드타임 A5/B3/C1·품질 A5/B3/C1, 종합 백분위로 같은 경계. '
+                '품질(품절이력) 등급은 원본 값이 없어 입력값. 계산 등급을 Z값에 사용',
         '안전재고': 'Z × σ × √(리드타임/7)',
         'ROP': 'LT평균수요 + 안전재고',
+        '재고 상태·위험도': '재고주수 = 현재고 ÷ 주수요 (27주 이상 Dead, 13주 이상 Slow, 그 외 Normal) · '
+                     '현재고Z = (현재고 − LT평균수요) ÷ LT수요편차 · 결품확률 = 1 − NORM.S.DIST(현재고Z, TRUE) '
+                     '(50% 이상 High, 30% 이상 Mid, 그 외 Low) · 빈 칸: 주수요 0이면 재고주수·DeadRisk, '
+                     'LT수요편차 0이거나 현재고 없음이면 현재고Z·결품확률·결품위험',
         '일수 계산': '적정재고일수·안전재고일수·현재고일수 = 값 ÷ (주수요/7)',
+        '세 기준 관계(산식 문서 §2(5))': 'SKU마다 ROP·안전재고·LT평균수요·LT수요편차는 가중평균 기준 하나이고 세 기준이 함께 쓴다. '
+                              '실적·FCST기준은 그 ROP·안전재고를 각 기준 주수요(×보정계수)/7로 나눈 일수만 다르다. '
+                              '실적기준_σ·FCST기준_σ는 참고값(안전재고 계산에 쓰지 않음)',
         '발주 규칙': '현재고 ≤ ROP이면 발주필요, 아니면 정상',
         '대조 항목': '수요, σ, LT평균수요, LT수요편차, 안전재고, ROP, 적정재고일수, 안전재고일수, 현재고'
                  '(현재고는 기준과 무관한 값이라 세 기준 행 모두에 같은 비교가 들어간다)',
         '대조 허용오차': '엑셀 표시 자릿수 반올림 ±0.5단위 + 엑셀값의 0.5%(보정계수·가중치 반올림 여유)',
         '보정계수 이상': f'보정계수가 0이거나 {CORRECTION_MAX:g}보다 크면 점검메모 보정계수이상(계산은 그대로). '
-                   '사후 검증에서는 실적기준·FCST기준을 채점 제외(제외사유 보정계수이상), 가중평균·기존수기는 그대로 채점',
+                   '사후 검증에서는 실적기준·FCST기준의 수요 오차만 채점 제외(제외사유 보정계수이상(수요오차만)). '
+                   '결품 방어·실제 기준 재고일수는 ROP를 함께 쓰므로 가중평균과 같은 제외 규칙을 따른다. '
+                   '제외사유 꼬리표: (수요오차만) = 수요 오차만 제외, (결품방어만) = 결품 방어·실제 기준 재고일수만 제외',
         '검증 원칙': '실제 출고는 검증에만 쓰고 계산 입력에는 쓰지 않는다',
         '검증 대상 SKU': '기준 파일과 실제 출고 파일 두 파일에 모두 있는 SKU. '
                      '실제 파일에 없으면 메모 실적파일없음, 실제 파일에만 있으면 메모 계산대상없음(채점 안 함)',

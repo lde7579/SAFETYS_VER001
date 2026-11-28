@@ -118,22 +118,38 @@ def validate(results: list[SkuResult], actual: WeeklySales, weeks: range) -> lis
         no_actual = res.actual_mean is None
         no_fcst = res.fcst_mean is None
         both = ', '.join(r for r, f in (('실적없음', no_actual), ('FCST없음', no_fcst)) if f) or None
-        # 보정계수 이상치는 보정계수를 쓰는 실적·FCST기준만 채점에서 뺀다(다른 사유가 있으면 그 사유 우선)
         k = inp.correction
         bad_k = '보정계수이상' if k is not None and (k == 0 or k > CORRECTION_MAX) else None
-        reasons = {'기존수기': both, '가중평균': both,
-                   '실적기준': '실적없음' if no_actual else bad_k,
-                   'FCST기준': 'FCST없음' if no_fcst else bad_k}
+        # 산식 문서 §2(5): ROP(목표재고량)는 SKU별로 하나(가중평균)이고 세 기준이 함께 쓴다.
+        # 그래서 결품 방어·실제 기준 재고일수 채점 제외는 모든 기준이 가중평균과 같은 사유를 따른다.
+        lt_reasons = {b: both for b in VALIDATION_BASES}
+        # 수요 오차는 기준마다 예측 수요가 다르므로 그 기준의 입력으로 제외한다.
+        # 보정계수 이상치는 보정계수를 쓰는 실적·FCST기준 수요만 뺀다(다른 사유가 있으면 그 사유 우선)
+        # 보정계수가 없으면 실적·FCST기준 수요를 만들 수 없으므로 수요 오차에서 뺀다
+        bad_k = bad_k or ('보정계수없음' if k is None else None)
+        demand_reasons = {'기존수기': both, '가중평균': both,
+                          '실적기준': '실적없음' if no_actual else bad_k,
+                          'FCST기준': 'FCST없음' if no_fcst else bad_k}
 
         checks = {}
         for b, (target, predicted) in targets.items():
-            if reasons[b]:
-                checks[b] = BasisCheck(None, None, None, None, None, reasons[b])
+            lt_r, dm_r = lt_reasons[b], demand_reasons[b]
+            if lt_r and dm_r:
+                # 양쪽 다 빠지면 두 사유를 순서대로 합치되 겹치는 사유는 한 번만 적는다
+                parts = [p for r in (dm_r, lt_r) for p in r.split(', ')]
+                reason = ', '.join(dict.fromkeys(parts))
+                checks[b] = BasisCheck(None, None, None, None, None, reason)
                 continue
+            if lt_r:
+                target = None
+            if dm_r:
+                predicted = None
             error = predicted - week_avg if predicted is not None and week_avg is not None else None
             covered = target >= lt_demand if target is not None and lt_demand is not None else None
             days = target / (week_avg / 7) if target is not None and week_avg is not None and week_avg > 0 else None
-            checks[b] = BasisCheck(target, predicted, error, covered, days)
+            # 한쪽만 제외되면 어느 쪽인지 사유에 적는다
+            note = f'{dm_r}(수요오차만)' if dm_r else (f'{lt_r}(결품방어만)' if lt_r else None)
+            checks[b] = BasisCheck(target, predicted, error, covered, days, note)
         rows.append(ValidationRow(inp.sku, inp.group, inp.lead_time_days,
                                   week_avg, lt_demand, checks, None))
 

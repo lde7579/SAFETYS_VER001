@@ -48,6 +48,40 @@ class BasisResult:
     ss_days: float | None
     onhand_days: float | None
     order: str | None
+    # 재고 상태·위험도 (산식 문서 §2(1)(2)(3)(7))
+    stock_weeks: float | None = None      # 재고주수 = 현재고 / 주간 수요
+    dead_risk: str | None = None          # Dead / Slow / Normal
+    onhand_z: float | None = None         # 현재 재고의 Z값 = (현재고 - LT 평균수요) / LT 수요편차
+    stockout_prob: float | None = None    # 결품확률 = 1 - NORM.S.DIST(현재 재고 Z, TRUE)
+    stockout_risk: str | None = None      # High / Mid / Low
+
+
+# 산식 문서 §2(2) Dead Risk 경계(주)와 §2(3) 결품 위험등급 경계(확률)
+DEAD_WEEKS, SLOW_WEEKS = 27, 13
+HIGH_PROB, MID_PROB = 0.5, 0.3
+
+
+def dead_risk(stock_weeks: float | None) -> str | None:
+    """재고주수 27주 이상 Dead, 13주 이상 Slow, 그 외 Normal."""
+    if stock_weeks is None:
+        return None
+    if stock_weeks >= DEAD_WEEKS:
+        return 'Dead'
+    return 'Slow' if stock_weeks >= SLOW_WEEKS else 'Normal'
+
+
+def stockout_risk(prob: float | None) -> str | None:
+    """결품확률 50% 이상 High, 30% 이상 Mid, 그 외 Low."""
+    if prob is None:
+        return None
+    if prob >= HIGH_PROB:
+        return 'High'
+    return 'Mid' if prob >= MID_PROB else 'Low'
+
+
+def norm_s_dist(z: float) -> float:
+    """표준정규 누적분포(엑셀 NORM.S.DIST(z, TRUE))."""
+    return 0.5 * math.erfc(-z / math.sqrt(2))
 
 
 @dataclass(frozen=True)
@@ -90,8 +124,38 @@ def compute_basis(demand_week, sigma_week, lead_time_days, grade, onhand) -> Bas
     if rop is not None and onhand is not None:
         order = 'ORDER' if onhand <= rop else 'OK'
 
+    # 재고 상태·위험도. 수요나 편차가 0이면 나눌 수 없어 비운다
+    stock_weeks = onhand / demand_week if onhand is not None and demand_week != 0 else None
+    onhand_z = prob = None
+    if onhand is not None and lt_demand is not None and lt_sigma:
+        onhand_z = (onhand - lt_demand) / lt_sigma
+        prob = 1 - norm_s_dist(onhand_z)
+
     return BasisResult(demand_week, sigma_week, lt_weeks, lt_demand, lt_sigma, z,
-                       safety_stock, rop, target_days, ss_days, onhand_days, order)
+                       safety_stock, rop, target_days, ss_days, onhand_days, order,
+                       stock_weeks, dead_risk(stock_weeks), onhand_z, prob, stockout_risk(prob))
+
+
+def derive_basis(wavg: BasisResult, demand_week, sigma_week, onhand) -> BasisResult:
+    """실적·FCST기준 결과: 가중평균의 적정 안전재고·ROP(수량)를 이 기준의 일평균 수요로 나눠 일수로 바꾼다.
+
+    산식 문서 §2(5) '실적/FCST 기준 적정 안전재고일수 = ROP ÷ (기준 주수요 × 보정계수 ÷ 7)'.
+    LT 평균수요·LT 수요편차·Z·안전재고·ROP·발주 판정·현재고 Z·결품확률은 가중평균과 같다.
+    재고주수·Dead Risk는 이 기준의 주수요로 나눈다.
+    """
+    target_days = ss_days = onhand_days = stock_weeks = None
+    # 수요(보정계수 없음 등)가 없어도 ROP·안전재고·발주는 SKU의 가중평균 값을 그대로 쓰고 일수만 비운다
+    if demand_week is not None and demand_week != 0:
+        daily = demand_week / 7
+        if wavg.rop is not None:
+            target_days = wavg.rop / daily
+            ss_days = wavg.safety_stock / daily
+        if onhand is not None:
+            onhand_days = onhand / daily
+            stock_weeks = onhand / demand_week
+    return BasisResult(demand_week, sigma_week, wavg.lt_weeks, wavg.lt_demand, wavg.lt_sigma, wavg.z,
+                       wavg.safety_stock, wavg.rop, target_days, ss_days, onhand_days, wavg.order,
+                       stock_weeks, dead_risk(stock_weeks), wavg.onhand_z, wavg.stockout_prob, wavg.stockout_risk)
 
 
 def _mean_std(values) -> tuple[float, float]:
@@ -122,11 +186,13 @@ def compute_sku(inp: SkuInputs) -> SkuResult:
     actual = (hm * k, hs) if k is not None else (None, None)
     fcst = (fm * k, fs) if k is not None else (None, None)
 
-    args = (inp.lead_time_days, inp.grade, inp.onhand)
+    wavg = compute_basis(*weighted, inp.lead_time_days, inp.grade, inp.onhand)
     bases = {
-        '가중평균': compute_basis(*weighted, *args),
-        '실적기준': compute_basis(*actual, *args),
-        'FCST기준': compute_basis(*fcst, *args),
+        '가중평균': wavg,
+        # 산식 문서 §2(5): 적정 안전재고·ROP(수량)는 SKU마다 가중평균 기준 하나이고,
+        # 실적·FCST기준은 그 수량을 각 기준의 일평균 수요(×보정계수)로 나눈 일수만 다르다
+        '실적기준': derive_basis(wavg, *actual, inp.onhand),
+        'FCST기준': derive_basis(wavg, *fcst, inp.onhand),
     }
 
     memo: list[str] = []

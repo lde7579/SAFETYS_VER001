@@ -36,7 +36,7 @@ const formulaBases = ['가중평균', '실적기준', 'FCST기준'];
 const isNum = (v) => typeof v === 'number' && !Number.isNaN(v);
 const pct = (v, d = 1) => (isNum(v) ? (v * 100).toFixed(d) + '%' : '–');
 // 차이는 화면에 보이는 반올림 값끼리 뺀다(예: 69.0% − 60.6% = 8.4%p)
-const pp = (a, b) => ((Math.round(a * 1000) - Math.round(b * 1000)) / 10).toFixed(1) + '%p';
+const pp = (a, b) => ((a - b) * 100).toFixed(1) + '%p';
 const f1 = (v) => (isNum(v) ? v.toLocaleString('en-US', { minimumFractionDigits: 1, maximumFractionDigits: 1 }) : '–');
 const int = (v) => (isNum(v) ? Math.round(v).toLocaleString('en-US') : '–');
 const qty = (v) => (isNum(v) && Math.abs(v) < 100 ? f1(v) : int(v));
@@ -66,6 +66,7 @@ const bestGroup = bigGroups.reduce((a, b) => (D.metrics[a]['가중평균'].wape 
 const bestWape = formulaBases.reduce((a, b) => (M[a].wape <= M[b].wape ? a : b));
 const coverGap = M['기존수기'].cover - M['가중평균'].cover; // 양수면 기존수기가 높음
 const SS = D.safety;
+const XL = D.excel; // 엑셀대조 SKU 판정 건수
 const oldLevels = Object.keys(D.days.old_safety_levels);
 function wsRow(period, scope, weights, basis) {
   if (!WS) return null;
@@ -79,13 +80,15 @@ const contrib = wsReady && WS.contributions ? WS.contributions.groups : null;
 const topContrib = contrib ? Object.entries(contrib).filter(([, v]) => isNum(v.share)).sort((a, b) => b[1].share - a[1].share).slice(0, 2) : [];
 const topContribText = topContrib.map(([g, v]) => `${g} ${pct(v.share, 0)}`).join(' · ');
 const METHOD = { '그룹최적': '그룹', '공통최적': '전체 합산', '현재유지': '현재 유지' };
-// AI 가중치 탐색: 후보 수·그룹 수·탐색 공간. 그룹 오차는 그 그룹의 w에만 달려 있어서
+// 가중치 탐색: 후보 수·그룹 수·탐색 공간. 그룹 오차는 그 그룹의 w에만 달려 있어서
 // 그룹 × 후보 계산으로 전체 조합(후보 수의 그룹 수 제곱)에서 고른 것과 같은 답을 얻는다.
 const CANDS = WS ? [...new Set(WS.candidates.map((c) => c.w))].sort((a, b) => a - b) : [];
 const NG = WS ? WS.choices.length : 0;
 const SPACE = WS ? Math.pow(CANDS.length, NG) : null;
 const man = (v) => (isNum(v) ? Math.round(v / 1e4).toLocaleString('en-US') + '만' : '–');
-const TESTS = isNum(D.tests) ? D.tests : null;
+const TESTS = D.tests && isNum(D.tests.passed) ? D.tests.passed : null;
+// 통과 수와 건너뛴 수를 함께 적는다(건너뜀은 실데이터 원본 파일이 있을 때만 실행되는 테스트)
+const TESTS_TXT = TESTS === null ? '?' : `${int(TESTS)} 통과${D.tests.skipped ? `·${D.tests.skipped} 건너뜀` : ''}`;
 const SMALL = WS ? WS.choices.filter((c) => c.method === '공통최적').map((c) => c.group) : [];
 const MINSKU = (() => {
   const m = WS && String(WS.criteria['작은 그룹 규칙'] || '').match(/(\d+)\s*개?\s*미만/);
@@ -98,7 +101,7 @@ const WRANGE = D.weights.length
 const pres = new pptxgen();
 pres.layout = 'LAYOUT_WIDE';
 pres.title = TASK;
-pres.subject = 'AI 탐색으로 찾은 가중평균 수요로 안전재고일수 산출·검증';
+pres.subject = '가중평균 수요로 SKU별 안전재고일수 산출 · Grid Search로 가중치 검증';
 pres.theme = { headFontFace: FONT, bodyFontFace: FONT };
 let page = 0;
 
@@ -264,7 +267,7 @@ const cov = (v) => (v === '결품' ? '미방어' : v);
 // 간지: 세 질문(왜 / 무엇을 / 좋아졌나)과 앞으로를 나눈다
 const SECTIONS = [
   ['왜 만들었나', '사용자 · 현재 방식의 한계 · 바뀌는 것 · 계획 대비'],
-  ['어떤 기술로 만들었나', 'AI 기술 구성 · 파이프라인 · 산식 · 사례 · 재고등급 · 품질 장치'],
+  ['어떤 기술로 만들었나', '적용 기법 · 파이프라인 · 산식 · 사례 · 산출 결과 · 재고등급 · 품질 장치'],
   ['최적 가중치를 어떻게 찾았나', '탐색 설계 · 후보 전체 채점 · 탐색 결과'],
   ['실제 출고로 확인했나', '실험 설계 · 결과 1~3 · 해석과 한계'],
   ['앞으로 무엇을 하나', 'MLOps 운영안 · 다음 단계 · 달성도 · 정리'],
@@ -294,10 +297,14 @@ function divider(i) {
   T(s, '결과 보고 · 구매·SCM·MP 시스템 담당', { x: 0.9, y: 1.05, w: 9, h: 0.4, fontSize: 15, color: C.sky });
   T(s, lines(['MP 시스템 상품 안전재고', '산출 Logic 변경']),
     { x: 0.9, y: 1.65, w: 11.5, h: 1.9, fontSize: 42, bold: true, color: C.white, valign: 'middle', lineSpacingMultiple: 1.05 });
-  T(s, 'AI 탐색으로 찾은 가중평균 수요로 SKU별 안전재고일수를 산출·검증', { x: 0.9, y: 3.75, w: 11.5, h: 0.5, fontSize: 20, color: 'D5DEE7' });
+  T(s, '가중평균 수요로 SKU별 안전재고일수 산출 · Grid Search로 가중치 검증', { x: 0.9, y: 3.75, w: 11.5, h: 0.5, fontSize: 20, color: 'D5DEE7' });
   R(s, 0.9, 4.75, 2.6, 0.06, C.teal);
-  T(s, D.run_date, { x: 0.9, y: 5.0, w: 6, h: 0.4, fontSize: 15, bold: true, color: C.white });
-  T(s, `가중치 ${man(SPACE)} 조합 가운데 실제 출고에 가장 가까운 값을 찾고, 고를 때 쓰지 않은 실제 출고로 확인했습니다.`,
+  // 생성 일시는 년월일시분까지 표기한다(작성 = 이 PPT를 만든 시각, 산출 = 결과 xlsx 실행 시각)
+  const pad = (n) => String(n).padStart(2, '0');
+  const now = new Date();
+  const built = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}`;
+  T(s, `작성 ${built}  ·  산출 실행 ${D.run_date}`, { x: 0.9, y: 5.0, w: 9, h: 0.4, fontSize: 15, bold: true, color: C.white });
+  T(s, `그룹별 후보 ${CANDS.length}개를 ${CANDS.length * NG}번 채점해 가중치를 고르고(작은 그룹은 전체 합산값), Holdout 구간 실제 출고로 확인했습니다.`,
     { x: 0.9, y: 5.45, w: 11.5, h: 0.36, fontSize: 12.5, color: C.sky });
   tag(s, '결과 보고', 'outline');
   footer(s, 'presentation/data.json (out/ 결과 파일에서 추출)', true);
@@ -306,14 +313,14 @@ function divider(i) {
 // ======================================================================= 한 장 요약
 (function summary() {
   const s = slide({
-    title: `가중치 ${man(SPACE)} 조합 가운데 최적 가중평균을 찾았습니다`,
+    title: wsReady ? `안전재고일수 SKU별 산출 · 가중치 검증 WAPE ${pct(wsCur.wape)} → ${pct(wsNew.wape)}` : 'SKU별 안전재고일수를 산출했습니다',
     sub: '누구를 위해, 무엇을, 어떻게 만들었고 지금 어디까지 왔는가',
     tagText: '요약', tagKind: 'dark', source: `${WS ? WS.source + ' › 선택가중치·검증비교 · ' : ''}${SRC} › 산출결과`,
   });
   const cards = [
     ['users', '누구를 위해', ['구매 담당과 SCM(MP 시뮬레이션) 담당', '매주 SKU별 안전재고 일수를 정해 MP에 올리는 사람']],
-    ['table', '무엇을', [`고정값(${oldLevels.join('·')}일)인 MP 일별 안전재고를`, 'SKU별 최적 가중평균 수요로 산출한 값으로']],
-    ['search', '어떻게 (AI 탐색)', [`그룹별 가중치 후보 ${CANDS.length}개를 모두 채점해 최적값 선택`, '고를 때 쓰지 않은 구간의 실제 출고로 확인']],
+    ['table', '무엇을', [`고정값(${oldLevels.join('·')}일)인 MP 일별 안전재고를`, '구매마스터 가중치의 가중평균 수요로 산출한 값으로']],
+    ['search', '어떻게 (Grid Search)', [`그룹별 가중치 후보 ${CANDS.length}개를 모두 채점해 최적값 선택`, 'Holdout 구간(선택에 안 쓴 실제 출고)으로 확인']],
   ];
   const cw = (CW - 0.4) / 3;
   cards.forEach(([ic, head, body], i) => {
@@ -323,12 +330,12 @@ function divider(i) {
     T(s, head, { x: x + 1.1, y: y + 0.34, w: cw - 1.3, h: 0.5, fontSize: 17, bold: true, color: C.navy, valign: 'middle' });
     T(s, lines(body), { x: x + 0.3, y: y + 1.06, w: cw - 0.5, h: 0.92, fontSize: 12.5, color: C.text, paraSpaceAfter: 4 });
   });
-  label(s, `지금까지 · 탐색 검증 구간 ${HOLD} · 안전재고일수는 기존값이 있는 ${SS.n} SKU`, MX, 3.92, 10);
+  label(s, `지금까지 · 탐색 검증 구간 ${HOLD} · 안전재고일수는 기존값·산식값이 모두 있는 ${SS.n} SKU`, MX, 3.92, 10);
   const kw = (CW - 0.6) / 4;
   const kpis = [
-    { v: man(SPACE), l: '탐색한 가중치 조합', n: `품목그룹 ${NG}개 × 후보 ${CANDS.length}개 (${CANDS.length}의 ${NG}제곱)`, c: C.teal },
-    { v: wsReady ? pct(wsNew.wape) : PENDING, l: 'AI 탐색 후 수요 오차율', n: wsReady ? `현재 가중치 ${pct(wsCur.wape)}보다 ${pp(wsCur.wape, wsNew.wape)} 낮음` : '', c: C.teal },
-    { v: `${f1(SS.new_median)}일`, l: '산식 안전재고일수 중앙값', n: `기존 고정값 중앙값 ${f1(SS.old_median)}일 · SKU마다 다른 값`, c: C.teal },
+    { v: man(SPACE), l: '비교한 가중치 조합', n: `${CANDS.length}의 ${NG}제곱 · 그룹별로 나눠 ${CANDS.length * NG}번 계산 (작은 그룹은 전체 합산값)`, c: C.teal },
+    { v: wsReady ? pct(wsNew.wape) : PENDING, l: 'Grid Search 후 WAPE', n: wsReady ? `현재 가중치 ${pct(wsCur.wape)}보다 ${pp(wsCur.wape, wsNew.wape)} 낮음` : '', c: C.teal },
+    { v: `${f1(SS.new_median)}일`, l: '산식 안전재고일수 중앙값', n: `기존 고정값 ${f1(SS.old_median)}일 · 구매마스터 가중치 기준`, c: C.teal },
     { v: wsReady ? pct(wsNew.cover) : PENDING, l: '결품 방어율 (탐색 후)', n: wsReady ? `탐색 전 ${pct(wsCur.cover)} · 서비스 수준(Z) 조정이 다음 과제` : '', c: C.red, warn: true },
   ];
   kpis.forEach((k, i) => {
@@ -351,7 +358,7 @@ divider(0);
 // ======================================================================= 사용자
 (function users() {
   const s = slide({
-    title: '두 담당자 모두 가중치를 얼마로 둘지 근거가 필요합니다',
+    title: '담당자마다 가중치·안전재고를 정할 근거가 필요합니다',
     sub: '결과를 쓰는 사람과 그들이 매주 겪는 불편 (요청 자료와 설계 문서에서 정리한 업무 가정)',
     tagText: '업무 가정', tagKind: 'light', source: '설계 문서 2026-11-19 §1~2 · 기준 파일 시트 구성',
   });
@@ -389,7 +396,7 @@ divider(0);
   RR(s, x3, y2, cw, 1.2, C.redL);
   icon(s, 'alert', x3 + 0.3, y2 + 0.27, 0.66, C.red);
   T(s, '이번 범위가 아닌 것', { x: x3 + 1.15, y: y2 + 0.18, w: cw - 1.4, h: 0.38, fontSize: 14, bold: true, color: C.red, valign: 'middle' });
-  T(s, '결품 확률·악성 재고 위험·발주 우선순위, MP DB 직접 연동, 화면 개발', { x: x3 + 1.15, y: y2 + 0.58, w: cw - 1.4, h: 0.45, fontSize: 12.5, color: C.text, valign: 'middle' });
+  T(s, '발주 우선순위 자동 결정, MP DB 직접 연동, 화면 개발', { x: x3 + 1.15, y: y2 + 0.58, w: cw - 1.4, h: 0.45, fontSize: 12.5, color: C.text, valign: 'middle' });
 })();
 
 // ======================================================================= 현재 방식의 한계
@@ -405,7 +412,7 @@ divider(0);
       body: '수요 크기·흔들림·리드타임과 관계없이 정해 둔 일수가 그대로 MP에 들어갑니다' },
     { ic: 'gear', h: '정해 둔 가중치', big: WRANGE, cap: `품목그룹별 실적 가중치 (현재 ${D.weights.length}개 그룹)`,
       body: '실적과 FCST를 섞는 비중이 그룹마다 다르지만, 그 값이 최선인지 실제 출고로 확인하는 절차가 없습니다' },
-    { ic: 'chart', h: '많은 경우의 수', big: man(SPACE), cap: `그룹 ${NG}개 × 후보 ${CANDS.length}개의 조합`,
+    { ic: 'chart', h: '많은 경우의 수', big: man(SPACE), cap: `후보 ${CANDS.length}개의 ${NG}제곱 (그룹별로 나누면 ${CANDS.length * NG}번 계산)`,
       body: '가중치 조합마다 안전재고가 달라집니다. 모든 조합을 사람이 계산해 비교하기는 어렵습니다' },
   ];
   const cw = (CW - 0.6) / 3, y = 1.72, h = 3.7;
@@ -431,23 +438,23 @@ divider(0);
 (function beforeAfter() {
   const s = slide({
     title: '가중치를 데이터로 고르고, 결과를 실제 출고로 채점합니다',
-    sub: '같은 업무를 Before(현재 방식)와 After(AI 기반 산출)로 나란히 놓고, 이번 데이터의 근거 수치를 붙였습니다',
+    sub: '같은 업무를 Before(현재 방식)와 After(산식 기반 산출)로 나란히 놓고, 이번 데이터의 근거 수치를 붙였습니다',
     tagText: '구현', tagKind: 'teal', source: `${SRC} › 산출결과·재고등급·검증요약${WS ? ' · ' + WS.source : ''}`,
   });
   const rows = [
-    ['가중치 결정', '그룹별로 정해 둔 값을 계속 사용', `후보 ${CANDS.length}개를 모두 채점해 오차가 가장 작은 값 선택`,
+    ['가중치 결정', '그룹별로 정해 둔 값을 계속 사용', `후보 ${CANDS.length}개 채점으로 더 나은 값 제안 (산출은 구매마스터 가중치)`,
       wsReady ? `${pct(wsCur.wape)} → ${pct(wsNew.wape)}` : PENDING, `검증 구간 ${HOLD} 수요 오차율`],
     ['일별 안전재고', `고정값 ${oldLevels.length}종 (${D.days.old_safety_n} SKU)`, 'SKU마다 수요 편차·리드타임·등급으로 계산', `${f1(SS.new_min)}~${f1(SS.new_max)}일`, `산식 안전재고일수 (${SS.n} SKU)`],
-    ['서비스 수준', '품목그룹마다 같은 일수 (등급과 무관)', '재고등급(단가·회전율·리드타임·품질)별 Z값 적용', `${D.grades.match}/${D.grades.total}`, '등급 규칙이 기존 등급과 일치'],
-    ['성능 확인', '맞았는지 확인하지 않음', '이후 9주 실제 출고로 오차율·결품 방어율 채점', pct(M['가중평균'].wape), `사후 검증 ${VAL} 오차율`],
+    ['서비스 수준', '품목그룹마다 같은 일수 (등급과 무관)', '재고등급(단가·회전율·리드타임·품질)별 Z값 적용', `${D.grades.letter_match}/${D.grades.total}`, '기존 재고등급과 같은 SKU'],
+    ['성능 확인', '맞았는지 확인하지 않음', '이후 9주 실제 출고로 오차율·결품 방어율 채점', pct(M['가중평균'].wape), `사후 검증 ${VAL} 오차율 (현재 가중치 · 공통 ${M['가중평균'].n_demand} SKU)`],
     ['이상 값', '조용히 섞임', '점검메모 10종과 채점 제외 사유를 기록', `${D.memos.with_memo} SKU`, `메모가 붙은 SKU (${D.memos.total}개 중)`],
-    ['운영', '매주 사람이 다시 계산', '명령 한 번으로 산출·탐색·검증·리포트 재현', `${int(TESTS)}개`, '자동 테스트로 규칙 고정'],
+    ['운영', '매주 사람이 다시 계산', '정해진 명령 순서로 산출·탐색·검증·리포트 재현', TESTS_TXT, '자동 테스트로 규칙 고정'],
   ];
   const y0 = 1.72;
   const cx = { item: MX, before: MX + 1.75, arrow: MX + 5.6, after: MX + 6.05, ev: MX + 9.95 };
   const cwid = { item: 1.6, before: 3.75, after: 3.75, ev: CW - 9.95 };
   T(s, 'Before · 현재 방식', { x: cx.before, y: y0, w: cwid.before, h: 0.34, fontSize: 13, bold: true, color: C.red, valign: 'middle' });
-  T(s, 'After · AI 기반 산출', { x: cx.after, y: y0, w: cwid.after, h: 0.34, fontSize: 13, bold: true, color: C.teal, valign: 'middle' });
+  T(s, 'After · 산식 기반 산출', { x: cx.after, y: y0, w: cwid.after, h: 0.34, fontSize: 13, bold: true, color: C.teal, valign: 'middle' });
   T(s, '근거 수치', { x: cx.ev, y: y0, w: cwid.ev, h: 0.34, fontSize: 13, bold: true, color: C.navy, valign: 'middle' });
   const rh = 0.7, step = 0.77;
   rows.forEach((r, i) => {
@@ -472,10 +479,10 @@ divider(0);
   const rows = [
     ['항목', '원래 계획', '실제로 한 것', '바꾼 이유'],
     [cellOpt('1단계 범위', { bold: true }), '가중평균 기준 일수 산출', hl('세 기준 산출 + 사후 검증 잣대'), '개선 효과를 잴 잣대를 먼저 만들어야 전후를 비교할 수 있음'],
-    [cellOpt('2단계 재고등급', { bold: true }), '회전율·리드타임·품질 등급까지 모두 자동', hl('단가·회전율 등급, 점수, 종합, 재고등급 자동 (리드타임·품질 등급은 입력값)'), '리드타임 일수만으로는 등급이 정해지지 않음 (같은 FLT 14일이 A와 C로 나뉨)'],
-    [cellOpt('3단계 가중치', { bold: true }), '과거 W01~22로 고르고 W23~31로 확인', hl(`AI 탐색: 후보 ${CANDS.length}개 전체 채점, ${SEL}로 고르고 ${HOLD}로 확인`), 'W23~31 시점의 FCST 스냅샷이 없어 과거 구간을 쓸 수 없음'],
-    [cellOpt('운영 방식', { bold: true }), '수동 실행', hl('명령 한 번으로 재현되는 파이프라인 + 자동 테스트 (MLOps 기반)'), '매주 같은 잣대로 다시 고르고 확인하려면 재현성이 먼저'],
-    [cellOpt('범위 밖', { bold: true }), '—', '결품 확률·악성 재고 위험·MP DB 연동은 후속', '검증 잣대를 먼저 확보'],
+    [cellOpt('2단계 재고등급', { bold: true }), '회전율·리드타임·품질 등급까지 모두 자동', hl('단가·회전율·리드타임 등급, 점수, 종합, 재고등급 자동 (품절이력 등급은 입력값)'), '품절이력은 원본 값이 없어 백분위를 낼 수 없음'],
+    [cellOpt('3단계 가중치', { bold: true }), '과거 W01~22로 고르고 W23~31로 확인', hl(`Grid Search: 후보 ${CANDS.length}개 전체 채점, ${SEL}로 고르고 ${HOLD}로 확인`), 'W23~31 시점의 FCST 스냅샷이 없어 과거 구간을 쓸 수 없음'],
+    [cellOpt('운영 방식', { bold: true }), '수동 실행', hl('정해진 명령 순서로 재현되는 파이프라인 + 자동 테스트 (MLOps 기반)'), '매주 같은 잣대로 다시 고르고 확인하려면 재현성이 먼저'],
+    [cellOpt('범위 밖', { bold: true }), '—', 'MP DB 연동·화면 개발은 후속 (산식 문서 §2 재고주수·Dead Risk·결품확률은 구현)', '검증 잣대를 먼저 확보'],
   ];
   table(s, rows, { x: MX, y: 1.75, w: CW, colW: [1.75, 2.9, 3.85, CW - 1.75 - 2.9 - 3.85], rowH: [0.5, 0.82, 0.82, 0.82, 0.82, 0.62], fontSize: 12 });
 })();
@@ -483,21 +490,21 @@ divider(0);
 // ======================================================================= 간지 2
 divider(1);
 
-// ======================================================================= AI 기술 구성
+// ======================================================================= 적용 기법 구성
 (function aiTech() {
   const s = slide({
-    title: 'AI·머신러닝 기법 여섯 가지를 조합했습니다',
+    title: '적용 기법 여섯 가지와 각자 맡은 일',
     sub: '각 기법이 이 과제에서 맡은 일과 근거 · 오른쪽 아래 표시는 구현 여부',
     tagText: '기술 구성', tagKind: 'teal',
-    source: `src/safety_stock (weight_search · inventory_days) · tests/ 자동 테스트 ${int(TESTS)}개${WS ? ' · ' + WS.source + ' › 적용기준' : ''}`,
+    source: `src/safety_stock (weight_search · inventory_days) · tests/ 자동 테스트 ${TESTS_TXT}${WS ? ' · ' + WS.source + ' › 적용기준' : ''}`,
   });
   const cards = [
-    ['search', 'Grid Search', '하이퍼파라미터 탐색', `실적 가중치 w를 0.0~1.0(후보 ${CANDS.length}개)로 바꿔 가며 품목그룹 ${NG}개를 모두 채점합니다`, `탐색 공간 ${man(SPACE)} 조합`, '구현'],
+    ['search', 'Grid Search', '하이퍼파라미터 탐색', `실적 가중치 w를 0.0~1.0(후보 ${CANDS.length}개)로 바꿔 가며 품목그룹 ${NG}개를 모두 채점합니다`, `${CANDS.length * NG}번 채점으로 전수 비교`, '구현'],
     ['calendar', 'Time-series Holdout', '시계열 검증 (백테스트)', `고르는 구간(${SEL})과 확인 구간(${HOLD})을 나눠 미래 정보가 선택에 섞이지 않게 합니다`, '확인 구간은 선택에 미사용', '구현'],
-    ['lock', 'Regularization · Pooling', '과적합 방지', `SKU ${MINSKU}개 미만 그룹은 전체를 합쳐 고른 w를 써서 작은 표본의 우연을 걸러 냅니다`, `${SMALL.join('·')} 적용`, '구현'],
-    ['chart', 'Statistical Safety Stock', '통계적 안전재고 모형', '수요 편차(σ)·리드타임·서비스 수준(Z)으로 SKU별 안전재고와 안전재고일수를 계산합니다', `${D.sku_total} SKU 산출`, '구현'],
-    ['flow', 'MLOps Pipeline', 'MLOps 파이프라인', '데이터 검사 → 산출 → 탐색 → 검증 → 리포트를 명령 한 번으로 재현하고 버전으로 관리합니다', `자동 테스트 ${int(TESTS)}개`, '구현 + 제안'],
-    ['gear', 'Generative AI Agent', '생성형 AI 개발 에이전트', '설계·코드·테스트·독립 검토를 AI 에이전트(Claude)가 맡고, 사람은 판단과 승인을 맡습니다', '단계마다 별도 AI 검토', '구현'],
+    ['lock', 'Pooling', '과적합 방지', `SKU ${MINSKU}개 미만 그룹은 전체를 합쳐 고른 w를 써서 작은 표본의 우연을 걸러 냅니다`, `${SMALL.join('·')} 적용`, '구현'],
+    ['chart', 'Statistical Safety Stock', '통계적 안전재고 모형', '수요 편차(σ)·리드타임·서비스 수준(Z)으로 SKU별 안전재고와 안전재고일수를 계산합니다', `${D.sku_total} SKU 처리 · ${SS.all_new_n} SKU 값 산출`, '구현'],
+    ['flow', 'MLOps Pipeline', 'MLOps 파이프라인', '데이터 검사 → 산출 → 탐색 → 검증 → 리포트를 정해진 명령 순서로 재현하고 git으로 버전 관리합니다', `자동 테스트 ${TESTS_TXT}`, '구현 + 제안'],
+    ['check', 'Data Validation', '입력 데이터 검사', '시트·열 누락, 가중치 합, 보정계수 이상을 실행 전에 검사하고 점검메모로 남깁니다', `점검메모 ${D.memos.with_memo} SKU`, '구현'],
   ];
   const cw = (CW - 0.4) / 3, ch = 2.25;
   cards.forEach(([ic, en, ko, body, ev, st], i) => {
@@ -513,21 +520,21 @@ divider(1);
   });
   box(s, [
     { text: '핵심  ', options: { bold: true, color: '8FC9C9' } },
-    { text: '예측 공식은 현업이 쓰던 가중평균 그대로 두고, 그 가중치를 머신러닝의 모델 선택 방식으로 고릅니다. 결과를 설명할 수 있고 MP에 바로 넣을 수 있습니다.', options: { color: C.white } },
+    { text: '안전재고일수는 산식 문서대로 구매마스터 가중치로 계산하고, 가중치 자체는 Grid Search와 Holdout 검증으로 더 나은 값을 제안합니다.', options: { color: C.white } },
   ], MX, 6.36, CW, 0.6, { fill: C.navy, fontSize: 12, bold: true, align: 'left', margin: 12, round: 0.06 });
 })();
 
 // ======================================================================= 구성과 데이터 경계
 (function architecture() {
   const s = slide({
-    title: '파이프라인 한 번으로 산출·탐색·검증이 끝납니다',
-    sub: '기준 데이터 → 세 영역 + AI 탐색 → 결과 xlsx · 사후 검증용 실제 출고는 계산 입력에 섞지 않습니다',
+    title: '정해진 명령 순서로 산출·탐색·검증이 끝납니다',
+    sub: '기준 데이터 → 세 영역 + 가중치 탐색 → 결과 xlsx · 사후 검증용 실제 출고는 계산 입력에 섞지 않습니다',
     tagText: '구현', tagKind: 'teal', source: 'src/safety_stock/ 폴더 구조 · README.md (코드 이름은 부록 5)',
   });
   const ix = MX, iw = 2.95, iy = 1.72, ih = 3.2;
   RR(s, ix, iy, iw, ih, C.light);
   T(s, '기준 데이터 (8/28 점검 파일)', { x: ix + 0.2, y: iy + 0.15, w: iw - 0.4, h: 0.4, fontSize: 13.5, bold: true, color: C.navy, valign: 'middle' });
-  const inputs = ['구매마스터', 'SCM FCST (W35~47, 13주)', `WMS 출고 (${HIST})`, '현재고 (창고 합산)', '등급 입력 (리드타임·품질)'];
+  const inputs = ['구매마스터', 'SCM FCST 8/24 (W35~47)', `WMS 출고 (${HIST})`, '현재고 (창고 합산)', '리드타임(일) · 품질 등급(입력)'];
   inputs.forEach((t, i) => T(s, '·  ' + t, { x: ix + 0.25, y: iy + 0.68 + i * 0.47, w: iw - 0.4, h: 0.42, fontSize: 12, color: C.text, valign: 'middle' }));
   const mx = 4.05, mw = 4.25;
   const mods = [
@@ -545,7 +552,7 @@ divider(1);
   const ox = 8.95, ow = W - MX - ox, oy = 1.72;
   RR(s, ox, oy, ow, 3.2, C.tealL);
   T(s, '결과 xlsx (주요 시트)', { x: ox + 0.2, y: oy + 0.15, w: ow - 0.4, h: 0.4, fontSize: 13.5, bold: true, color: C.teal, valign: 'middle' });
-  const sheets = [['산출결과', 'SKU별 세 기준 값'], ['재고등급', '등급 계산 과정'], ['검증_SKU', '실제 출고와 비교'], ['검증요약', '기준·그룹별 지표'], ['적용기준', '산식·규칙 기록'], ['가중치탐색', '후보 채점·선택·확인']];
+  const sheets = [['산출결과', 'SKU별 세 기준 값'], ['재고등급', '등급 계산 과정'], ['검증_SKU', '실제 출고와 비교'], ['검증요약', '기준·그룹별 지표'], ['적용기준', '산식·규칙 기록'], ['(별도 파일) 가중치탐색.xlsx', '후보 채점·선택']];
   sheets.forEach(([a, b], i) => {
     T(s, [{ text: a, options: { bold: true, color: C.navy } }, { text: '  ' + b, options: { color: C.slate } }],
       { x: ox + 0.25, y: oy + 0.65 + i * 0.42, w: ow - 0.4, h: 0.38, fontSize: 12, valign: 'middle' });
@@ -564,8 +571,8 @@ divider(1);
   // 꺾은선: 사후 검증 → 결과 시트
   line(s, 8.3, by + bh / 2, 1.05, 0, C.red, { width: 1.5 });
   arrow(s, 9.35, by + bh / 2, 0, -(by + bh / 2 - 4.97), C.red);
-  T(s, 'AI · 자동화', { x: 9.75, y: by - 0.02, w: 2.98, h: 0.3, fontSize: 11, bold: true, color: C.slate, valign: 'middle' });
-  [['AI 가중치 탐색', '후보 전체 채점'], ['발표 자동 생성', '숫자 직접 추출']].forEach(([a, b], i) => {
+  T(s, '자동화', { x: 9.75, y: by - 0.02, w: 2.98, h: 0.3, fontSize: 11, bold: true, color: C.slate, valign: 'middle' });
+  [['Grid Search', '후보 전체 채점'], ['발표 자동 생성', '숫자 직접 추출']].forEach(([a, b], i) => {
     box(s, [{ text: a, options: { bold: true, color: C.navy, breakLine: true, fontSize: 11.5 } }, { text: b, options: { color: C.slate, fontSize: 10.5 } }],
       9.75 + i * 1.52, by + 0.32, 1.46, bh - 0.32, { fill: C.white, lineColor: C.line, round: 0.06, margin: 3 });
   });
@@ -585,9 +592,9 @@ divider(1);
     ['리드타임 수요', '가중평균 수요 × 리드타임 ÷ 7'],
     ['리드타임 수요 편차', '수요 편차 × √(리드타임 ÷ 7)'],
     ['안전재고', 'Z값 × 리드타임 수요 편차'],
-    ['안전재고일수', '안전재고 ÷ 일평균 수요', 'MP 일별 안전재고를 대체할 값'],
+    ['안전재고일수', '안전재고 ÷ 일평균 수요', 'MP 값 · 산식 문서 §2(4)'],
     ['발주점', '리드타임 수요 + 안전재고', '현재고가 이 아래면 발주'],
-    ['적정 재고일수', '리드타임 + 안전재고일수', '발주점을 일수로 본 값 (비교용)'],
+    ['적정 재고일수', '발주점 ÷ 일평균 수요', '산식 문서 §2(5) · 가중평균은 LT + 안전재고일수'],
   ];
   const bw = 2.82, bh = 1.32, gx = 0.29;
   chain.forEach(([h, f, c], i) => {
@@ -612,15 +619,15 @@ divider(1);
       MX + 0.2 + i * 0.93, y + 0.6, 0.83, 0.95, { fill: C.navy2, color: C.white, round: 0.06, margin: 2 });
   });
   table(s, [
-    ['기준', '평균 수요 (주)', '수요 편차 (주)'],
-    [cellOpt('가중평균', { bold: true, color: C.teal }), '실적·FCST 평균을 가중치로', '실적·FCST 편차를 가중치로'],
-    [cellOpt('실적기준', { bold: true }), '실적평균 × 보정계수', '실적 편차'],
-    [cellOpt('FCST기준', { bold: true }), 'FCST평균 × 보정계수', 'FCST 편차'],
+    ['기준', '평균 수요 (주)', '적정 재고일수 (ROP는 SKU별 공통)'],
+    [cellOpt('가중평균', { bold: true, color: C.teal }), '실적·FCST 평균을 가중치로', 'ROP ÷ (수요 ÷ 7)'],
+    [cellOpt('실적기준', { bold: true }), '실적평균 × 보정계수', 'ROP ÷ (수요 ÷ 7)'],
+    [cellOpt('FCST기준', { bold: true }), 'FCST평균 × 보정계수', 'ROP ÷ (수요 ÷ 7)'],
   ], { x: 3.95, y, w: 4.6, colW: [1.1, 1.75, 1.75], rowH: 0.42, fontSize: 11, headSize: 11.5 });
   RR(s, 8.85, y, W - MX - 8.85, 1.75, C.light);
   const notes = [
     ['실적평균', `출고 ${HIST} 주평균 (빈 칸 제외)`],
-    ['FCST평균', '8/24 FCST 앞 13주 평균 (빈 칸은 0)'],
+    ['FCST평균', 'FCST 기준일 8/24, 앞 13주 평균 (빈 칸 0)'],
     ['일평균 수요', '가중평균 수요 ÷ 7'],
     ['보정계수', '과소예측 보정계수 (현업 입력)'],
   ];
@@ -671,14 +678,14 @@ function caseSlide(c, { title, sub, tagText, footRule, favorable }) {
     T(s, a, { x: rx + 0.22, y, w: 2.1, h: 0.4, fontSize: 11.5, color: C.slate, valign: 'middle' });
     T(s, b, { x: rx + 2.25, y, w: rw - 2.45, h: 0.4, fontSize: 12, bold: true, color: col, valign: 'middle', align: 'right' });
   });
-  T(s, `선정 규칙: ${footRule}${favorable ? ' (산식에 유리한 사례)' : ''}`, { x: MX, y: 6.79, w: CW, h: 0.24, fontSize: 10, color: C.gray, valign: 'middle' });
+  T(s, `선정 규칙: ${footRule}${favorable ? ' (산식에 유리한 사례)' : ''} · 표는 반올림 표시, 계산은 반올림 전 값`, { x: MX, y: 6.79, w: CW, h: 0.24, fontSize: 10, color: C.gray, valign: 'middle' });
   return s;
 }
 
 (function example() {
   const c = D.case;
   const s = caseSlide(c, {
-    title: `대표 사례: 일별 안전재고 ${c.old_ss_days}일 → ${f1(c.s)}일`,
+    title: `유리한 사례: 일별 안전재고 ${c.old_ss_days}일 → ${f1(c.s)}일`,
     sub: `${c.sku} · ${c.group} ${c.name} · 재고등급 ${c.grade} · 리드타임 ${c.lt}일 · 다음 장은 반대 사례`,
     tagText: '사례', footRule: c.rule, favorable: true,
   });
@@ -747,12 +754,65 @@ function caseSlide(c, { title, sub, tagText, footRule, favorable }) {
     rx, 5.7, rw, 1.07, { fill: C.amberL, color: C.navy, fontSize: 12, bold: true, align: 'left', margin: 10, round: 0.06 });
 })();
 
+// ======================================================================= 재고 상태·결품 위험 (산식 문서 §2(1)(2)(3)(7))
+(function stockStatus() {
+  const ST = D.stock;
+  const s = slide({
+    title: `결품 위험 High ${ST.risk.High} · Dead ${ST.dead.Dead} · 수요 0 재고 ${ST.zero_demand_stock} SKU`,
+    sub: `산식 문서 §2(1)(2)(3)(7) · 가중평균 기준 · ${ST.n_risk} SKU (수요 있는 ${ST.n_with_demand}개 중 현재고 없는 ${ST.no_onhand}개 제외)`,
+    tagText: '산출 결과', tagKind: 'teal', source: `${SRC} › 산출결과 (가중평균_재고주수·DeadRisk·현재고Z·결품확률·결품위험)`,
+  });
+  // 왼쪽: 두 분포 막대
+  const lx = MX, lw = 5.6;
+  const dist = (title, rule, items, y) => {
+    RR(s, lx, y, lw, 2.4, C.light);
+    T(s, title, { x: lx + 0.25, y: y + 0.1, w: lw - 0.5, h: 0.36, fontSize: 13.5, bold: true, color: C.navy, valign: 'middle' });
+    T(s, rule, { x: lx + 0.25, y: y + 0.46, w: lw - 0.5, h: 0.3, fontSize: 10.5, color: C.gray, valign: 'middle' });
+    const tot = items.reduce((a, [, v]) => a + v, 0) || 1;
+    let bx = lx + 0.25; const bwAll = lw - 0.5;
+    items.forEach(([k, v, col]) => {
+      const w = (v / tot) * bwAll;
+      if (v > 0) box(s, w > 0.7 ? `${k} ${v}` : String(v), bx, y + 0.9, w, 0.6, { fill: col, color: C.white, bold: true, fontSize: 12, margin: 0 });
+      bx += w;
+    });
+    T(s, items.map(([k, v]) => `${k} ${v}`).join(' · '), { x: lx + 0.25, y: y + 1.6, w: lw - 0.5, h: 0.32, fontSize: 11.5, color: C.text, valign: 'middle' });
+  };
+  dist('Dead Risk (재고주수 = 현재고 ÷ 주수요)', '27주 이상 Dead · 13주 이상 Slow · 그 외 Normal',
+    [['Dead', ST.dead.Dead, C.red], ['Slow', ST.dead.Slow, C.amber], ['Normal', ST.dead.Normal, C.teal]], 1.72);
+  T(s, lines([`재고주수 중앙값 ${f1(ST.weeks_median)}주`, `수요 0인 재고 ${ST.zero_demand_stock} SKU(${int(ST.zero_demand_qty)}개): 재고주수 무한대, 문서상 Dead 해당`]),
+    { x: lx + 0.25, y: 1.72 + 1.9, w: lw - 0.5, h: 0.44, fontSize: 10, color: C.slate, valign: 'middle' });
+  dist('결품 위험등급 (결품확률)', '50% 이상 High · 30% 이상 Mid · 그 외 Low',
+    [['High', ST.risk.High, C.red], ['Mid', ST.risk.Mid, C.amber], ['Low', ST.risk.Low, C.teal]], 4.3);
+  T(s, `발주필요 ${ST.order_needed}개 중 High ${ST.risk.High}개 · High 중 ${ST.high_onhand_diff}개는 현재고가 엑셀과 다름(원본 미확인)`, { x: lx + 0.25, y: 4.3 + 1.95, w: lw - 0.5, h: 0.3, fontSize: 11, color: C.slate, valign: 'middle' });
+  // 오른쪽: 결품확률 상위 SKU 표, Dead 상위 SKU
+  const rx = lx + lw + 0.3, rw = W - MX - rx;
+  label(s, `결품확률 상위 5 SKU${ST.ties ? ` (같은 확률 ${ST.ties}개 더 있음)` : ''}`, rx, 1.72, rw);
+  const rows = [['SKU', '그룹', '현재고', 'LT 평균수요', '현재고 Z', '결품확률']];
+  // 반올림하면 100.0%로 보이는 값은 >99.9%로 적는다(확률 1이 아님)
+  const prob = (v) => (v > 0.999 ? '>99.9%' : pct(v));
+  ST.top.forEach((t) => rows.push([cellOpt(t.sku + (t.onhand_diff ? ' *' : ''), { bold: true }), t.group, int(t.onhand), qty(t.lt_demand), t.z.toFixed(2), cellOpt(prob(t.prob), { bold: true, color: C.red })]));
+  // 열 폭 합이 표 너비(rw)와 같아야 칸이 깨지지 않는다
+  const fixed = [1.75, 0.65, 0.8, 1.1, 0.85];
+  table(s, rows, { x: rx, y: 2.08, w: rw, colW: [...fixed, rw - fixed.reduce((a, b) => a + b, 0)], rowH: 0.36, fontSize: 10.5, headSize: 10.5, align: 'center' });
+  if (ST.top.some((t) => t.onhand_diff)) T(s, '* 현재고가 기존 엑셀과 다른 SKU (엑셀 현재고로는 결품확률이 낮을 수 있음)', { x: rx, y: 4.27, w: rw, h: 0.24, fontSize: 9.5, color: C.gray, valign: 'middle' });
+  label(s, '재고주수 상위 Dead SKU', rx, 4.55, rw);
+  T(s, ST.dead_skus.map((d) => `${d.sku} (${d.group}) ${f1(d.weeks)}주`).join(' · '),
+    { x: rx, y: 4.9, w: rw, h: 0.62, fontSize: 11, color: C.text, valign: 'top' });
+  box(s, lines([
+    '현재고 Z = (현재고 − LT 평균수요) ÷ LT 수요편차',
+    '결품확률 = 1 − NORM.S.DIST(Z, TRUE)',
+    D.stock_check && D.stock_check.n
+      ? `엑셀 대조: 수요·현재고·LT 값이 엑셀과 같은 ${D.stock_check.n} SKU 중 ${D.stock_check.match}개가 엑셀 결품확률과 일치(±1%p)`
+      : '엑셀 결품확률과 대조할 SKU가 없습니다',
+  ]), rx, 5.6, rw, 1.17, { fill: C.tealL, color: C.navy, fontSize: 11.5, align: 'left', margin: 10, round: 0.06 });
+})();
+
 // ======================================================================= 재고등급 자동화
 (function grades() {
   const G = D.grades;
   const s = slide({
-    title: `재고등급 규칙이 기존 등급 ${G.total}개와 모두 일치합니다`,
-    sub: '단가·회전율 백분위 → 등급 → 점수 → 종합 → 재고등급 → Z값 · 리드타임·품질 등급은 현업 입력값',
+    title: `재고등급을 산식 문서대로 계산: 기존 등급과 ${G.total}개 중 ${G.letter_match}개 같음`,
+    sub: '단가·회전율·리드타임 백분위 → 등급 → 점수 → 종합 → 재고등급 → Z값 · 품절이력(품질) 등급만 현업 입력값',
     tagText: '구현', tagKind: 'teal',
     source: `${SRC} › 재고등급`,
   });
@@ -769,16 +829,18 @@ function caseSlide(c, { title, sub, tagText, footRule, favorable }) {
   calc('회전율 백분위', cols[1], ys[1], cws[1]);
   calc(lines(['회전율 등급', '(분모 0이면 C)']), cols[2], ys[1], cws[2]);
   sc('A10 B5 C1', cols[3], ys[1], cws[3]);
-  inp(lines(['리드타임 등급', '(입력값)']), cols[0], ys[2], cws[0]);
-  inp(lines(['품질이슈 등급', '(입력값)']), cols[0], ys[3], cws[0]);
+  inp('리드타임(일)', cols[0], ys[2], cws[0]);
+  calc('리드타임 백분위', cols[1], ys[2], cws[1]);
+  calc(lines(['리드타임 등급', '≥0.75 A · ≥0.26 B']), cols[2], ys[2], cws[2]);
+  inp(lines(['품절이력 등급', '(품질이슈 · 입력값)']), cols[0], ys[3], cws[0]);
   sc('A5 B3 C1', cols[3], ys[2], cws[3]);
-  sc('A5 B3 C0', cols[3], ys[3], cws[3]);
-  [0, 1].forEach((r) => {
+  sc('A5 B3 C1', cols[3], ys[3], cws[3]);
+  [0, 1, 2].forEach((r) => {
     arrow(s, cols[0] + cws[0] + 0.02, ys[r] + h / 2, cols[1] - cols[0] - cws[0] - 0.04, 0);
     arrow(s, cols[1] + cws[1] + 0.02, ys[r] + h / 2, cols[2] - cols[1] - cws[1] - 0.04, 0);
     arrow(s, cols[2] + cws[2] + 0.02, ys[r] + h / 2, cols[3] - cols[2] - cws[2] - 0.04, 0);
   });
-  [2, 3].forEach((r) => arrow(s, cols[0] + cws[0] + 0.02, ys[r] + h / 2, cols[3] - cols[0] - cws[0] - 0.04, 0, C.mute, { dashType: 'dash' }));
+  [3].forEach((r) => arrow(s, cols[0] + cws[0] + 0.02, ys[r] + h / 2, cols[3] - cols[0] - cws[0] - 0.04, 0, C.mute, { dashType: 'dash' }));
   const ty = ys[0], th = ys[3] + h - ys[0];
   RR(s, cols[4], ty, cws[4], th, C.navy);
   const steps = ['종합', '= 네 점수 합', '↓', '종합 백분위', '↓', '재고등급', 'A · B · C', '↓', 'Z값'];
@@ -789,13 +851,15 @@ function caseSlide(c, { title, sub, tagText, footRule, favorable }) {
   R(s, MX, ly + 0.08, 0.22, 0.22, C.amberL); T(s, '현업 입력', { x: MX + 0.3, y: ly, w: 1.1, h: 0.38, fontSize: 11, valign: 'middle' });
   R(s, MX + 1.45, ly + 0.08, 0.22, 0.22, C.light); T(s, '계산', { x: MX + 1.75, y: ly, w: 0.7, h: 0.38, fontSize: 11, valign: 'middle' });
   R(s, MX + 2.5, ly + 0.08, 0.22, 0.22, C.white, { line: { color: C.teal, width: 1 } }); T(s, '점수', { x: MX + 2.8, y: ly, w: 0.7, h: 0.38, fontSize: 11, valign: 'middle' });
-  box(s, `백분위 = x보다 작은 값의 수 ÷ (n−1), 소수 셋째 자리 내림 (Excel PERCENTRANK.INC와 같음) · 모집단은 구매마스터 ${G.total}행 전체`,
-    MX, 6.06, 8.25, 0.66, { fill: C.light, fontSize: 11, align: 'left', margin: 8, round: 0.06 });
+  box(s, lines([
+    '백분위 = x보다 작은 값의 수 ÷ (n−1), 모집단은 값이 있는 행 · 문서에 없는 구현 해석: 소수 셋째 자리 내림, 회전율 분모 0이면 C, 종합도 백분위로 등급',
+    '산식 문서 기준: 리드타임(일)도 백분위로 등급, 품질 C = 1점 (기존 엑셀은 리드타임 입력 등급, 품질 C = 0점)',
+  ]), MX, 6.06, 8.25, 0.66, { fill: C.light, fontSize: 10.5, align: 'left', margin: 6, round: 0.06 });
   const rx = 9.2, rw = W - MX - rx;
   RR(s, rx, 1.75, rw, 2.25, C.tealL);
-  T(s, `${G.match} / ${G.total}`, { x: rx + 0.25, y: 1.85, w: rw - 0.5, h: 0.8, fontSize: 40, bold: true, color: C.teal, valign: 'middle' });
-  T(s, '기존 등급과 일치한 SKU', { x: rx + 0.25, y: 2.66, w: rw - 0.5, h: 0.34, fontSize: 14, bold: true, color: C.navy, valign: 'middle' });
-  T(s, lines(['대조: 단가 등급 · 회전율 등급 · 종합 · 재고등급', '리드타임·품질 등급은 현업 입력값']),
+  T(s, `${G.letter_match} / ${G.total}`, { x: rx + 0.25, y: 1.85, w: rw - 0.5, h: 0.8, fontSize: 40, bold: true, color: C.teal, valign: 'middle' });
+  T(s, '기존 재고등급과 같은 SKU', { x: rx + 0.25, y: 2.66, w: rw - 0.5, h: 0.34, fontSize: 14, bold: true, color: C.navy, valign: 'middle' });
+  T(s, lines([`등급이 바뀐 SKU ${G.changed}개 · 모든 대조 항목이 같은 SKU ${G.match}개`, '차이는 주로 리드타임 등급 계산 방식(입력값 → 백분위), 품질 C 1점 1행']),
     { x: rx + 0.25, y: 3.02, w: rw - 0.5, h: 0.9, fontSize: 11.5, color: C.slate, paraSpaceAfter: 2 });
   T(s, '계산 재고등급 분포', { x: rx, y: 4.15, w: rw, h: 0.32, fontSize: 12.5, bold: true, color: C.navy, valign: 'middle' });
   const tot = G.dist.A + G.dist.B + G.dist.C; let bx = rx;
@@ -825,8 +889,8 @@ function caseSlide(c, { title, sub, tagText, footRule, favorable }) {
   const cards = [
     ['doc', '점검메모', '입력이 빠지거나 이상하면 SKU 행에 사유를 적습니다 (10종, 부록 2)', `${D.memos.with_memo}/${D.memos.total}`, '메모가 붙은 SKU', topMemo],
     ['calendar', '미래 정보 차단', `가중치는 ${SEL}로만 고르고, ${HOLD} 실제 출고는 확인에만 씁니다`, HOLD, '선택에 쓰지 않은 확인 구간', '확인 구간 출고를 바꿔도 선택이 같음을 테스트로 확인'],
-    ['lock', '등급산출불가', '단가·리드타임·품질 등급이 없으면 등급을 비우고 Z값을 쓰지 않습니다 (조용히 C로 두지 않음)', `${D.grades.not_computable}건`, '이번 데이터', `구매마스터 ${D.grades.total}행 모두 계산됨`],
-    ['check', '채점 제외 규칙', '입력이 없거나 보정계수가 0 또는 3 초과면 채점에서 빼고 사유를 남깁니다', `${exW}개`, '가중평균 채점 제외 SKU', `${D.validation.total}개 중 ${D.validation.by_basis['가중평균'].demand_scored}개 채점`],
+    ['lock', '등급산출불가', '단가·리드타임·품질 등급이 없으면 등급을 비우고 Z값을 쓰지 않습니다 (조용히 C로 두지 않음)', `${D.grades.not_computable}건`, '이번 데이터', D.grades.not_computable ? `구매마스터 ${D.grades.total}행 중 ${D.grades.total - D.grades.not_computable}행 계산, 나머지는 등급 비움` : `구매마스터 ${D.grades.total}행 모두 계산됨`],
+    ['check', '채점 제외 규칙', '입력이 없으면 채점에서 빼고, 보정계수 이상은 수요 오차만 빼며 사유를 남깁니다', `${exW}개`, '가중평균 채점 제외 SKU', `${D.sku_total}개 중 ${D.validation.by_basis['가중평균'].demand_scored}개 채점`],
   ];
   const cw = (CW - 0.6) / 4, y = 1.75, h = 4.25;
   cards.forEach(([ic, a, b, big, bigl, foot], i) => {
@@ -840,7 +904,7 @@ function caseSlide(c, { title, sub, tagText, footRule, favorable }) {
     T(s, bigl, { x: x + 0.28, y: y + 3.48, w: cw - 0.5, h: 0.28, fontSize: 11, bold: true, color: C.slate, valign: 'middle' });
     T(s, foot, { x: x + 0.28, y: y + 3.76, w: cw - 0.5, h: 0.45, fontSize: 10.5, color: C.gray });
   });
-  box(s, `보정계수 이상은 산출은 그대로, 채점만 제외 · 사후 검증 구간 실제 출고는 계산 입력에 넣지 않음 · 자동 테스트 ${int(TESTS)}개로 규칙 고정`,
+  box(s, `보정계수 이상은 산출은 그대로, 수요 오차만 채점 제외 · 사후 검증 구간 실제 출고는 계산 입력에 넣지 않음 · 자동 테스트 ${TESTS_TXT}로 규칙 고정`,
     MX, 6.2, CW, 0.56, { fill: C.navy, color: C.white, fontSize: 12, bold: true, align: 'left', margin: 12, round: 0.06 });
 })();
 
@@ -850,7 +914,7 @@ divider(2);
 // ======================================================================= 가중치 탐색 방법
 (function wsMethod() {
   const s = slide({
-    title: `AI 가중치 탐색: 앞 4주로 고르고 뒤 5주로 확인합니다`,
+    title: `가중치 탐색(Grid Search): 앞 4주로 고르고 뒤 5주로 확인합니다`,
     sub: `8/24 계산값은 그대로 두고, 사후 검증 구간을 선택 구간(${SEL})과 검증 구간(${HOLD})으로 나눴습니다`,
     tagText: '실험 방법', tagKind: 'light',
     source: `가중치 탐색 설계(2026-11-20) · ${SRC} › 산출결과(현재 가중치)${WS ? ' · ' + WS.source + ' › 적용기준' : ''}`,
@@ -863,7 +927,8 @@ divider(2);
   box(s, lines(['선택 구간', SEL]), X(35), y, X(39) - X(35) - 0.03, 0.5, { fill: C.amber, color: C.white, bold: true, fontSize: 10.5, margin: 0 });
   box(s, lines(['검증 구간', HOLD]), X(39), y, X(44) - X(39) - 0.03, 0.5, { fill: C.teal, color: C.white, bold: true, fontSize: 10.5, margin: 0 });
   box(s, 'FCST 8/24 스냅샷 W35~47 (계산 입력)', X(35), y + 0.6, X(48) - X(35), 0.36, { fill: 'EFE3CB', color: '8A6420', bold: true, fontSize: 10.5, margin: 0 });
-  line(s, X(35) - 0.015, y - 0.15, 0, 1.25, C.red, { width: 1.5, dashType: 'dash' });
+  // W35 눈금 글자(y + 1.0)에 닿지 않도록 그 위에서 끝낸다
+  line(s, X(35) - 0.015, y - 0.15, 0, 1.1, C.red, { width: 1.5, dashType: 'dash' });
   T(s, '8/24 계산 시점', { x: X(35) - 1.75, y: y + 0.62, w: 1.7, h: 0.32, fontSize: 10.5, bold: true, color: C.red, align: 'right', valign: 'middle' });
   [1, 10, 20, 31, 35, 39, 43, 47].forEach((w) => T(s, `W${String(w).padStart(2, '0')}`, { x: X(w) - 0.3 + wk / 2, y: y + 1.0, w: 0.6, h: 0.24, fontSize: 10, color: C.gray, align: 'center' }));
   const crit = WS ? WS.criteria : {};
@@ -954,7 +1019,7 @@ divider(2);
   const cv = wsCur, nv = wsNew;
   const coverDown = ready && isNum(nv.cover) && isNum(cv.cover) && nv.cover < cv.cover;
   const s = slide({
-    title: ready ? `AI 탐색 결과: 검증 구간 오차율 ${pct(cv.wape)} → ${pct(nv.wape)}` : `가중치 탐색 결과: ${PENDING}`,
+    title: ready ? `Grid Search 결과: 검증 구간 WAPE ${pct(cv.wape)} → ${pct(nv.wape)}` : `가중치 탐색 결과: ${PENDING}`,
     sub: ready
       ? `개선은 ${topContribText}에 몰려 있고, 결품 방어율은 ${pct(cv.cover)} → ${pct(nv.cover)}${coverDown ? '로 낮아졌습니다' : '입니다'} · 검증 구간 ${HOLD}`
       : '가중치 탐색 결과 파일(out/가중치탐색.xlsx)이 생기면 두 명령을 다시 돌려 이 장을 채웁니다',
@@ -970,7 +1035,7 @@ divider(2);
       const hv = hc && hn && isNum(hc.wape) && isNum(hn.wape);
       const col = hv ? (hn.wape < hc.wape ? C.teal : hn.wape > hc.wape ? C.red : C.text) : C.gray;
       const sh = contrib && contrib[c.group] ? contrib[c.group].share : null;
-      rows.push([cellOpt(c.group, { bold: true }), String(c.n), wfmt(c.current),
+      rows.push([cellOpt(c.group, { bold: true }), `${c.n}/${hn && isNum(hn.n_demand) ? hn.n_demand : '–'}`, wfmt(c.current),
         cellOpt(wfmt(c.chosen), { bold: true, color: c.chosen !== c.current ? C.teal : C.text }),
         cellOpt(METHOD[c.method] || c.method, { color: c.method === '그룹최적' ? C.navy : C.gray }),
         `${pct(c.wape_current)} → ${pct(c.wape_chosen)}`,
@@ -981,13 +1046,13 @@ divider(2);
     D.weights.forEach((w) => rows.push([cellOpt(w.group, { bold: true }), String(w.skus), wfmt(w.wh),
       cellOpt('예정', { color: C.gray }), cellOpt('–', { color: C.gray }), cellOpt(PENDING, { color: C.gray }), cellOpt(PENDING, { color: C.gray }), cellOpt('–', { color: C.gray })]));
   }
-  table(s, rows, { x: MX, y: 2.1, w: lw, colW: [0.65, 0.5, 0.7, 0.7, 0.9, 1.4, 1.5, 0.8], rowH: 0.37, fontSize: 10.5, headSize: 10.5, align: 'center' });
-  const noteY = 2.1 + 0.37 * rows.length + 0.06;
+  table(s, rows, { x: MX, y: 2.1, w: lw, colW: [0.6, 0.65, 0.65, 0.65, 0.9, 1.4, 1.5, 0.8], rowH: 0.37, fontSize: 10.5, headSize: 10.5, align: 'center' });
+  const noteY = 2.1 + 0.37 * rows.length + 0.12;
   const ends = ready ? WS.choices.filter((c) => isNum(c.chosen) && (c.chosen === 0 || c.chosen === 1) && c.method === '그룹최적') : [];
   const endText = ends.map((c) => `${c.group} ${wfmt(c.chosen)}(${c.chosen === 0 ? 'FCST만' : '실적만'})`).join(' · ');
   T(s, ready
     ? lines([
-      'SKU = 선택 구간 채점 수 · 검증 구간은 공통 범위 SKU · 감소 몫 = 오차 감소분 중 그룹 몫',
+      `SKU = 선택/검증(공통 범위) 채점 수 · 감소 몫은 검증 구간 ${WS && WS.contributions ? WS.contributions.n : ''} SKU 전체 기준(오차율 열은 공통 범위)`,
       `${endText ? `후보의 끝값을 고른 그룹: ${endText} · ` : ''}SKU 1~4개 그룹의 큰 변화는 우연일 수 있음`,
     ])
     : 'SKU = 구매마스터 SKU 수 · 탐색 결과가 나오면 선택 w와 구간별 오차율이 채워집니다',
@@ -1030,24 +1095,33 @@ divider(2);
     box(s, `후보 w별 오차율 곡선: ${PENDING}`, rx, cy, rw, 1.85, { fill: C.white, dash: true, lineColor: C.mute, color: C.gray, fontSize: 12 });
   }
   if (ready) {
-    const up = [], down = [];
+    const up = [], down = [], worseW = [], worseC = [];
     WS.choices.forEach((c) => {
       const hc = wsRow('검증', c.group, '현재', '가중평균'), hn = wsRow('검증', c.group, '탐색', '가중평균');
       if (hc && hn && isNum(hc.wape) && isNum(hn.wape)) {
         const t = `${c.group} ${pct(hc.wape)}→${pct(hn.wape)}`;
-        if (hn.wape < hc.wape) up.push(t); else if (hn.wape > hc.wape) down.push(`${c.group} 오차율 ${pct(hc.wape)}→${pct(hn.wape)}`);
+        if (hn.wape < hc.wape) up.push(t); else if (hn.wape > hc.wape) worseW.push(t);
       }
-      if (hc && hn && isNum(hc.cover) && isNum(hn.cover) && hn.cover < hc.cover) down.push(`${c.group} 방어율 ${pct(hc.cover)}→${pct(hn.cover)}`);
+      if (hc && hn && isNum(hc.cover) && isNum(hn.cover) && hn.cover < hc.cover) worseC.push(`${c.group} ${pct(hc.cover)}→${pct(hn.cover)}`);
     });
+    // 그룹별 악화는 지표마다 한 줄로 묶어 상자 안에 들어가게 한다
+    if (worseW.length) down.push(`그룹 오차율: ${worseW.join(' · ')}`);
+    if (worseC.length) down.push(`그룹 방어율: ${worseC.join(' · ')}`);
+    // 전체 범위에서 나빠진 지표: 편향(쏠림)이 커졌거나 기존수기 방어율이 낮아졌으면 함께 적는다
+    const oc = wsRow('검증', '전체', '현재', '기존수기'), on = wsRow('검증', '전체', '탐색', '기존수기');
+    if (oc && on && isNum(oc.cover) && isNum(on.cover) && on.cover < oc.cover) down.unshift(`기존수기 방어율 ${pct(oc.cover)}→${pct(on.cover)}`);
+    if (isNum(wsCur.bias) && isNum(wsNew.bias) && Math.abs(wsNew.bias) > Math.abs(wsCur.bias)) {
+      down.unshift(`편향 ${pct(wsCur.bias)}→${pct(wsNew.bias)} (${wsNew.bias < 0 ? '과소예측' : '과대예측'} 커짐)`);
+    }
     if (coverDown) down.unshift(`전체 방어율 ${pct(cv.cover)}→${pct(nv.cover)}`);
     const pair = (arr) => arr.reduce((acc, t, i) => (i % 2 ? (acc[acc.length - 1] += ' · ' + t, acc) : (acc.push(t), acc)), []);
-    const by = noteY + 0.62, bh = 6.85 - by, hw = (lw - 0.15) / 2;
+    const by = noteY + 0.56, bh = 6.88 - by, hw = (lw - 0.15) / 2;
     RR(s, MX, by, hw, bh, C.tealL);
     T(s, [{ text: '좋아진 것 (오차율)', options: { bold: true, color: C.teal, breakLine: true } }, ...lines(pair(up).length ? pair(up) : ['없음'], { color: C.text })],
       { x: MX + 0.15, y: by + 0.06, w: hw - 0.3, h: bh - 0.12, fontSize: 11, valign: 'top' });
     RR(s, MX + hw + 0.15, by, hw, bh, C.redL);
-    T(s, [{ text: '나빠진 것', options: { bold: true, color: C.red, breakLine: true } }, ...lines(pair(down).length ? pair(down) : ['없음'], { color: C.text })],
-      { x: MX + hw + 0.3, y: by + 0.06, w: hw - 0.3, h: bh - 0.12, fontSize: 11, valign: 'top' });
+    T(s, [{ text: '나빠진 것', options: { bold: true, color: C.red, breakLine: true } }, ...lines(down.length ? down : ['없음'], { color: C.text })],
+      { x: MX + hw + 0.3, y: by + 0.06, w: hw - 0.3, h: bh - 0.12, fontSize: down.length > 4 ? 10 : 11, valign: 'top' });
   }
 })();
 
@@ -1075,8 +1149,11 @@ divider(3);
   BASES.forEach((b, r) => {
     const yy = my0 + 0.33 + r * 0.33;
     T(s, b, { x: mx0, y: yy, w: mc[0], h: 0.3, fontSize: 11, color: C.white, valign: 'middle' });
-    [b === '기존수기' ? '–' : '●', '●', '●'].forEach((t, k) => T(s, t, { x: mx0 + mc.slice(0, k + 1).reduce((a, x) => a + x, 0), y: yy, w: mc[k + 1], h: 0.3, fontSize: 11, color: t === '●' ? '8FC9C9' : C.mute, align: 'center', valign: 'middle' }));
+    // 실적·FCST기준은 ROP를 가중평균과 함께 쓰므로 결품 방어·재고일수가 가중평균과 같다(=)
+    const same = b === '실적기준' || b === 'FCST기준';
+    [b === '기존수기' ? '–' : '●', same ? '=' : '●', same ? '=' : '●'].forEach((t, k) => T(s, t, { x: mx0 + mc.slice(0, k + 1).reduce((a, x) => a + x, 0), y: yy, w: mc[k + 1], h: 0.3, fontSize: 11, color: t === '●' || t === '=' ? '8FC9C9' : C.mute, align: 'center', valign: 'middle' }));
   });
+  T(s, '= 가중평균과 같음 (SKU별 ROP 공통)', { x: mx0, y: my0 + 0.33 + BASES.length * 0.33, w: pw - 0.6, h: 0.26, fontSize: 9.5, color: C.sky, valign: 'middle' });
   T(s, lines([`계산 입력: 출고 ${HIST}`, 'FCST 8/24 스냅샷 앞 13주 (W35~47)']),
     { x: MX + 0.3, y: 5.95, w: pw - 0.6, h: 0.65, fontSize: 11.5, color: C.sky, valign: 'bottom' });
   const rx = 5.15, rw = W - MX - rx;
@@ -1110,7 +1187,7 @@ divider(3);
   const rl = [
     `공통 범위: 수요는 세 산식 기준 모두 채점된 SKU(${M['가중평균'].n_demand}개), 결품 방어는 네 기준 모두 채점된 SKU(${M['가중평균'].n_lt}개)`,
     `채점 제외(가중평균): ${exText} · 실적파일없음 ${V.memo['실적파일없음'] || 0}`,
-    `보정계수 0 또는 3 초과 SKU는 실적·FCST기준만 채점 제외 (${D.memos.counts['보정계수이상'] || 0}개)`,
+    `보정계수 0 또는 3 초과 SKU는 실적·FCST기준 수요 오차율만 채점 제외 (${D.memos.counts['보정계수이상'] || 0}개)`,
     `리드타임 63일(사후 검증 구간) 초과 SKU는 결품 방어 채점 불가 (${V.lt_over_window}개)`,
   ];
   T(s, rl.map((t, i) => ({ text: t, options: { bullet: { indent: 12 }, breakLine: i < rl.length - 1 } })),
@@ -1122,26 +1199,28 @@ divider(3);
   const s = slide({
     title: `결과 1. 세 산식 중 ${bestWape}의 수요 오차가 가장 낮습니다`,
     sub: coverGap > 0
-      ? `단, 결품 방어율은 기존수기(${pct(M['기존수기'].cover)})가 가중평균(${pct(M['가중평균'].cover)})보다 높습니다 · 사후 검증 구간 ${VAL} · 공통 범위`
+      ? `SKU별 ROP를 세 기준이 함께 써(문서 §2(5)) 방어율·재고일수가 같음 · 결품 방어율은 기존수기 ${pct(M['기존수기'].cover)}보다 낮음`
       : `결품 방어율도 가중평균이 기존수기 이상입니다 · 사후 검증 구간 ${VAL} · 공통 범위`,
     tagText: '실험 결과', tagKind: 'dark', source: `${SRC} › 검증요약 (공통 범위)`,
   });
   const cw = (CW - 0.6) / 3, y = 1.72, h = 3.95;
   const mk = (key) => BASES.map((b) => ({ label: b, value: M[b][key], color: BASIS_COLOR[b], strong: b === '가중평균', empty: '없음' }));
+  // 방어율·재고일수는 ROP(목표재고량)로만 정해지므로 세 산식 기준이 같다: 기존수기와 '산식(공통)' 두 막대로 보인다
+  const mk2 = (key) => [['기존수기', '기존수기'], ['가중평균', '산식 (SKU별 ROP 공통)']].map(([b, l]) => ({ label: l, value: M[b][key], color: BASIS_COLOR[b], strong: b === '가중평균', empty: '없음' }));
   const maxW = Math.max(...formulaBases.map((b) => M[b].wape)) * 1.2;
-  const maxD = Math.max(...BASES.map((b) => M[b].days_median)) * 1.2;
+  const maxD = Math.max(M['기존수기'].days_median, M['가중평균'].days_median) * 1.2;
   [0, 1, 2].forEach((i) => RR(s, MX + i * (cw + 0.3), y, cw, h, C.light));
   bars(s, { x: MX + 0.2, y: y + 0.12, w: cw - 0.4, h: h - 0.2, title: '수요 오차율 (WAPE)', better: `낮을수록 좋음 · ${M['가중평균'].n_demand} SKU · 기존수기는 예측 없음`, items: mk('wape'), max: maxW });
-  bars(s, { x: MX + cw + 0.5, y: y + 0.12, w: cw - 0.4, h: h - 0.2, title: '결품 방어율', better: `높을수록 좋음 · ${M['가중평균'].n_lt} SKU`, items: mk('cover'), max: 1.15 });
-  bars(s, { x: MX + 2 * (cw + 0.3) + 0.2, y: y + 0.12, w: cw - 0.4, h: h - 0.2, title: '실제 기준 재고일수 중앙값', better: '방어율이 같다면 낮을수록 좋음', items: mk('days_median'), max: maxD, fmt: (v) => f1(v) + '일' });
+  bars(s, { x: MX + cw + 0.5, y: y + 0.12, w: cw - 0.4, h: h - 0.2, title: '결품 방어율', better: `높을수록 좋음 · ${M['가중평균'].n_lt} SKU`, items: mk2('cover'), max: 1.15 });
+  bars(s, { x: MX + 2 * (cw + 0.3) + 0.2, y: y + 0.12, w: cw - 0.4, h: h - 0.2, title: '실제 기준 재고일수 중앙값', better: '방어율이 같다면 낮을수록 좋음', items: mk2('days_median'), max: maxD, fmt: (v) => f1(v) + '일' });
   const daysCut = 1 - M['가중평균'].days_median / M['기존수기'].days_median;
   box(s, lines([
     `세 산식 기준 중 가중평균의 수요 오차가 가장 낮습니다 (기존수기는 수요 예측이 없어 오차율 비교 대상이 아닙니다).`,
     coverGap > 0
-      ? `가중평균은 기존수기보다 재고일수가 ${pct(daysCut, 0)} 짧고, 결품 방어율은 ${pp(M['기존수기'].cover, M['가중평균'].cover)} 낮습니다.`
+      ? `산식(SKU별 ROP를 세 기준이 함께 씀)은 기존수기보다 재고일수가 ${pct(daysCut, 0)} 짧고, 결품 방어율은 ${pp(M['기존수기'].cover, M['가중평균'].cover)} 낮습니다.`
       : `가중평균은 기존수기보다 재고일수가 ${pct(daysCut, 0)} 짧습니다.`,
   ]), MX, 5.8, CW, 0.78, { fill: C.navy, color: C.white, fontSize: 12.5, bold: true, align: 'left', margin: 12, round: 0.06, paraSpaceAfter: 2 });
-  T(s, `참고 · 전체 범위(기준마다 SKU 수 다름) 오차율: 가중평균 ${pct(MALL['가중평균'].wape)} · 실적기준 ${pct(MALL['실적기준'].wape)} · FCST기준 ${pct(MALL['FCST기준'].wape)} / 결품 방어율: 기존수기 ${pct(MALL['기존수기'].cover)} · 가중평균 ${pct(MALL['가중평균'].cover)} · 실적기준 ${pct(MALL['실적기준'].cover)} · FCST기준 ${pct(MALL['FCST기준'].cover)}`,
+  T(s, `참고 · 전체 범위(기준마다 SKU 수 다름) 오차율: 가중평균 ${pct(MALL['가중평균'].wape)} · 실적기준 ${pct(MALL['실적기준'].wape)} · FCST기준 ${pct(MALL['FCST기준'].wape)} / 결품 방어율: 기존수기 ${pct(MALL['기존수기'].cover)} · 산식 ${pct(MALL['가중평균'].cover)}`,
     { x: MX, y: 6.62, w: CW, h: 0.36, fontSize: 10.5, color: C.gray, valign: 'middle' });
 })();
 
@@ -1155,23 +1234,25 @@ divider(3);
     sub: `품목그룹 × 기준 히트맵 · 사후 검증 구간 ${VAL} · 공통 범위 SKU를 그룹별로 나눈 값`,
     tagText: '실험 결과', tagKind: 'dark', source: `${SRC} › 검증요약 (품목그룹 범위)`,
   });
-  const lvW = (v) => (v <= 0.2 ? 0 : v <= 0.4 ? 1 : v <= 0.8 ? 2 : 3);
-  const lvC = (v) => (v >= 0.9 ? 0 : v >= 0.7 ? 1 : v >= 0.5 ? 2 : 3);
+  // 색 구간은 화면에 보이는 반올림 값(소수 없는 %)으로 정해 표시와 범례가 어긋나지 않게 한다
+  const r2 = (v) => Math.round(v * 100) / 100;
+  const lvW = (v) => (r2(v) <= 0.2 ? 0 : r2(v) <= 0.4 ? 1 : r2(v) <= 0.8 ? 2 : 3);
+  const lvC = (v) => (r2(v) >= 0.9 ? 0 : r2(v) >= 0.7 ? 1 : r2(v) >= 0.5 ? 2 : 3);
   const PAL = [[C.teal, C.white], [C.tealL, C.navy], ['F3D9A8', C.navy], ['D9665A', C.white]];
   const cols = [
     ...formulaBases.map((b) => ({ grp: '수요 오차율 (낮을수록 좋음)', b, key: 'wape', lv: lvW, fmt: (v) => pct(v, 0) })),
-    ...BASES.map((b) => ({ grp: '결품 방어율 (높을수록 좋음)', b, key: 'cover', lv: lvC, fmt: (v) => pct(v, 0) })),
-    ...['기존수기', '가중평균'].map((b) => ({ grp: '재고일수 중앙값', b, key: 'days_median', lv: null, fmt: (v) => f1(v) })),
+    ...[['기존수기', '기존수기'], ['가중평균', '산식']].map(([b, label]) => ({ grp: '결품 방어율 (높을수록 좋음)', b, label, key: 'cover', lv: lvC, fmt: (v) => pct(v, 0) })),
+    ...[['기존수기', '기존수기'], ['가중평균', '산식']].map(([b, label]) => ({ grp: '재고일수 중앙값', b, label, key: 'days_median', lv: null, fmt: (v) => f1(v) })),
   ];
   const x0 = MX + 1.55, cw = 1.08, gap = 0.05, y0 = 1.75;
   T(s, '품목그룹', { x: MX, y: y0 + 0.36, w: 1.0, h: 0.34, fontSize: 11.5, bold: true, color: C.navy, valign: 'middle' });
-  T(s, lines(['SKU', '(공통)']), { x: MX + 0.95, y: y0 + 0.33, w: 0.6, h: 0.42, fontSize: 10.5, bold: true, color: C.navy, valign: 'middle', align: 'center' });
+  T(s, lines(['SKU', '(수요)']), { x: MX + 0.95, y: y0 + 0.33, w: 0.6, h: 0.42, fontSize: 10.5, bold: true, color: C.navy, valign: 'middle', align: 'center' });
   let gx = x0, prev = null, startX = x0;
   const flushGroup = (name, sx, ex) => box(s, name, sx, y0, ex - sx - gap, 0.32, { fill: C.navy, color: C.white, bold: true, fontSize: 11.5, margin: 0 });
   cols.forEach((c) => {
     if (c.grp !== prev) { if (prev) { flushGroup(prev, startX, gx); gx += 0.12; } startX = gx; prev = c.grp; }
     c.x = gx;
-    T(s, c.b, { x: gx, y: y0 + 0.36, w: cw, h: 0.34, fontSize: 11, bold: true, color: BASIS_TEXT[c.b], align: 'center', valign: 'middle' });
+    T(s, c.label || c.b, { x: gx, y: y0 + 0.36, w: cw, h: 0.34, fontSize: 11, bold: true, color: BASIS_TEXT[c.b], align: 'center', valign: 'middle' });
     gx += cw + gap;
   });
   flushGroup(prev, startX, gx);
@@ -1277,9 +1358,9 @@ divider(3);
   const can = [
     `세 산식 기준 중 ${bestWape}의 수요 오차가 가장 낮았다 (오차율 ${pct(M[bestWape].wape)} · 사후 검증 구간 ${VAL} · 공통 ${M['가중평균'].n_demand} SKU)`,
     `산식은 기존수기보다 재고가 적고 (재고일수 ${f1(M['가중평균'].days_median)} 대 ${f1(M['기존수기'].days_median)}일) 결품 방어율도 낮다 (${pct(M['가중평균'].cover)} 대 ${pct(M['기존수기'].cover)} · 공통 ${M['가중평균'].n_lt} SKU)`,
-    `재고등급 규칙은 기존 등급 ${D.grades.total}행과 같다 (리드타임·품질 등급은 현업 입력값)`,
+    `재고등급은 산식 문서대로 계산해 기존 등급 ${D.grades.total}행 중 ${D.grades.letter_match}행과 같다 (리드타임을 백분위로 계산, 품질 C = 1점)`,
     wsReady
-      ? `AI 가중치 탐색: 검증 구간 ${HOLD}(${WS.contributions ? WS.contributions.n : ''} SKU)에서 오차율 ${pct(wsCur.wape)} → ${pct(wsNew.wape)}, 개선은 ${topContribText}에 몰림, 방어율 ${pct(wsCur.cover)} → ${pct(wsNew.cover)} (①과 구간이 다름)`
+      ? `Grid Search: 검증 구간 ${HOLD}(${WS.contributions ? WS.contributions.n : ''} SKU)에서 오차율 ${pct(wsCur.wape)} → ${pct(wsNew.wape)}, 개선은 ${topContribText}에 몰림, 방어율 ${pct(wsCur.cover)} → ${pct(wsNew.cover)} (①과 구간이 다름)`
       : `가중치 탐색 결과: ${PENDING}`,
   ];
   const ih = 1.1;
@@ -1295,8 +1376,10 @@ divider(3);
     ['calendar', '선택 구간 4주', 'W38에 다시 고르는 상황을 흉내 낸 것이라 실제 운영보다 낙관적일 수 있습니다.'],
     ['chart', '유의성 검정 없음', `공통 ${M['가중평균'].n_demand} SKU, 그룹은 1~${Math.max(...groupsOrdered.map((g) => D.metrics[g]['가중평균'].n_demand))}개. 차이가 우연인지 검정하지 않았습니다.`],
     ['doc', 'FCST 스냅샷 1개', '8/24 한 시점만 썼습니다. 주마다 다른 FCST로 같은 비교를 반복해야 합니다.'],
-    ['search', '채점 범위', `${D.validation.total} SKU 중 가중평균 수요 채점은 ${D.validation.by_basis['가중평균'].demand_scored}개입니다. 입력이 없는 SKU는 사유와 함께 뺐습니다.`],
-    ['db', '입력 일부 역산', SP ? `확인되지 않은 입력 ${int(SP.total)}칸(기말재고 예상·FCST·현재고)은 산식과 다른 시트 값으로 역산했습니다. 원본 파일로 재확인합니다.` : '원본 파일로 입력을 재확인합니다.'],
+    ['search', '채점 범위', `${D.sku_total} SKU 중 가중평균 수요 채점은 ${D.validation.by_basis['가중평균'].demand_scored}개입니다. 입력이 없는 SKU는 사유와 함께 뺐습니다.`],
+    SP
+      ? ['db', '입력 일부 역산', `확인되지 않은 입력 ${int(SP.total)}칸(기말재고 예상·FCST·현재고)은 산식과 다른 시트 값으로 역산했습니다. 원본 파일로 재확인합니다.`]
+      : ['db', '기존 엑셀과 차이', `가중평균 ${XL.compared} SKU 중 ${XL.mismatch}개가 엑셀과 다름(다른 식·리드타임 등급·전사 빈 칸·현재고). 실적·FCST는 엑셀이 기준별 ROP라 구조적으로 다름.`],
   ];
   const step = 0.775;
   lim.forEach(([ic, a, b], i) => {
@@ -1314,7 +1397,7 @@ divider(4);
 // ======================================================================= 운영 흐름 제안
 (function ops() {
   const s = slide({
-    title: '제안: MLOps로 매주 다시 고르고, 사람은 승인만 합니다',
+    title: '제안: 가중치는 MLOps로 매주 재선정, 사람은 검토·승인',
     sub: '담당자별 할 일 · 매주 쌓이는 사후 검증이 다음 주 가중치 선택(재학습)의 근거가 됩니다',
     tagText: '제안', tagKind: 'amber', source: '발표자료 설계 §3 · 설계 문서 2026-11-19 §2(주 단위 구동)',
   });
@@ -1328,7 +1411,7 @@ divider(4);
   const steps = [
     [0, '① MP 시뮬레이션', '주 1회 FCST·기말재고'],
     [1, '② 자동 실행', '데이터 검사·등급·산출'],
-    [1, '③ AI 재탐색', 'w 다시 고르기'],
+    [1, '③ 가중치 재탐색', 'Grid Search'],
     [2, '④ 검토·승인', '메모·미방어 SKU'],
     [3, '⑤ MP 배포', '일별 안전재고 교체'],
     [1, '⑥ 성능 모니터링', '오차율·방어율 추적'],
@@ -1352,11 +1435,12 @@ divider(4);
     }
   });
   // 되먹임: ⑥ → ② (다음 주 가중치·보정계수)
-  const p2 = pos[1], p6 = pos[5], fy = p2.y + bh + 0.1;
-  line(s, p6.x + sw / 2, p6.y + bh, 0, fy - p6.y - bh, C.amber, { width: 1.5, dashType: 'dash' });
+  // 박스 위쪽으로 돌려 ③→④·⑤→⑥ 세로 연결선과 겹치지 않게 한다
+  const p2 = pos[1], p6 = pos[5], fy = p2.y - 0.07;
+  line(s, p6.x + sw / 2, fy, 0, p6.y - fy, C.amber, { width: 1.5, dashType: 'dash' });
   line(s, p2.x + sw / 2, fy, p6.x - p2.x, 0, C.amber, { width: 1.5, dashType: 'dash' });
-  arrow(s, p2.x + sw / 2, fy, 0, -0.09, C.amber, { width: 1.5 });
-  box(s, '다음 주 재학습: 가중치·보정계수 다시 고르기', pos[3].x + 0.15, fy - 0.12, 2.9, 0.24, { fill: C.tealL, color: '8A6420', fontSize: 10, bold: true, margin: 0 });
+  arrow(s, p2.x + sw / 2, fy, 0, 0.06, C.amber, { width: 1.5 });
+  box(s, '다음 주 재학습: 가중치 다시 고르기', pos[3].x + 0.15, fy - 0.12, 2.9, 0.24, { fill: C.tealL, color: '8A6420', fontSize: 10, bold: true, margin: 0 });
   const by = ly0 + 4 * (lh + lg) + 0.05;
   box(s, [
     { text: 'MLOps 구성  ', options: { bold: true, color: C.amber } },
@@ -1368,18 +1452,21 @@ divider(4);
 (function next() {
   const s = slide({
     title: '다음 단계: 원본 파일로 다시 확인한 뒤 MP에 반영합니다',
-    sub: '순서대로 진행합니다 · 결과와 발표 숫자는 명령 한 번으로 다시 만들어집니다',
+    sub: '순서대로 진행합니다 · 결과와 발표 숫자는 부록의 명령 순서대로 다시 만들어집니다',
     tagText: '계획', tagKind: 'light', source: '설계 문서 비목표·한계 항목 · 이번 결과(결과 1~3, 가중치 탐색, 한계)',
   });
   const GSw = D.group_sums[worstGroup];
   const items = [
-    ['원본 파일로 재확인', '역산해 채운 입력을 원본 파일 값으로 바꿔 같은 산출·탐색·검증을 다시 돌림', '가장 먼저',
-      `역산해 채운 입력 ${D.supplement ? int(D.supplement.total) : '?'}칸 · 명령 한 번으로 재실행`],
+    D.supplement
+      ? ['원본 파일로 재확인', '역산해 채운 입력을 원본 파일 값으로 바꿔 같은 산출·탐색·검증을 다시 돌림', '가장 먼저',
+        `역산해 채운 입력 ${int(D.supplement.total)}칸 · 같은 명령으로 재실행`]
+      : ['원본 입력 재확인', '전사본 빈 칸과 기존 엑셀과 다른 값을 원본으로 확인하고 같은 산출·탐색·검증을 다시 돌림', '가장 먼저',
+        `엑셀과 다른 SKU ${XL.mismatch}/${XL.compared} (가중평균) · 같은 명령으로 재실행`],
     ['MP 시스템 반영', '산식 안전재고일수를 일별 안전재고 값으로 올리는 업로드 형식 확정', '재검증 후',
-      `산식 안전재고일수 중앙값 ${f1(SS.new_median)}일 (기존 고정값 ${oldLevels.join('·')}일)`],
-    ['서비스 수준(Z) 조정', '재고를 줄인 만큼 결품 방어율이 낮아진 것을 Z값으로 다시 맞춤', '현업 협의',
+      `구매마스터 가중치 기준 중앙값 ${f1(SS.new_median)}일 (기존 고정값 ${oldLevels.join('·')}일)`],
+    ['Z값 조정', '재고를 줄인 만큼 결품 방어율이 낮아진 것을 Z값으로 다시 맞춤', '현업 협의',
       `결품 방어율 가중평균 ${pct(M['가중평균'].cover)} 대 기존수기 ${pct(M['기존수기'].cover)}`],
-    ['등급·보정계수 기준', '리드타임 등급 기준을 문서로 정하고, 보정계수 k도 같은 방법으로 탐색', '현업 협의',
+    ['등급 기준 보완', '품절이력 원본 값을 받아 품질 등급도 백분위로 계산. 보정계수 k는 산식 문서 §3대로 현업 입력값 유지', '현업 협의',
       `보정계수 이상 ${D.memos.counts['보정계수이상'] || 0}개 · 없음 ${D.memos.counts['보정계수없음'] || 0}개`],
     ['주간 재탐색', 'FCST 스냅샷을 매주 쌓아 가중치를 다시 고르고 같은 비교를 반복 → 유의성 판단', '매주 자동',
       '지금은 8/24 스냅샷 1개, 선택 구간 4주'],
@@ -1416,16 +1503,18 @@ divider(4);
     : [`${PENDING} (탐색 결과 파일 대기)`, 'wip'];
   const rows = [
     ['안전재고일수 산출 (세 기준)', `${D.sku_total} SKU 처리, 입력 누락은 점검메모로 표시`, 'ok'],
-    ['재고등급 산출', `${D.grades.match}/${D.grades.total} 기존 등급과 일치. 리드타임·품질 등급은 입력값으로 남음`, 'part'],
-    ['AI 최적 가중치 탐색', ws[0], ws[1]],
+    ['재고등급 산출', `산식 문서대로 계산, 기존 등급과 ${D.grades.letter_match}/${D.grades.total} 같음. 품절이력 등급은 입력값으로 남음`, 'part'],
+    ['가중치 탐색 (Grid Search)', ws[0], ws[1]],
     ['더 맞는 값 찾기 (사후 검증)', `세 산식 중 ${bestWape} 오차율 ${pct(M[bestWape].wape)} 최저 · 기존수기보다 재고는 적고 결품 방어율도 낮음`, 'part'],
-    ['MLOps 파이프라인', `재현 파이프라인·자동 테스트 ${int(TESTS)}개 구현, 주간 재탐색·모니터링은 제안`, 'part'],
+    ['MLOps 파이프라인', `재현 파이프라인·자동 테스트 ${TESTS_TXT} 구현, 주간 재탐색·모니터링은 제안`, 'part'],
     ['통계적 유의성', `검정하지 않음 (공통 ${M['가중평균'].n_demand} SKU, FCST 스냅샷 1개)`, 'no'],
+    ['재고 상태·결품 위험', `산식 문서 §2(1)(2)(3)(7) 구현: High ${D.stock.risk.High}(이 중 ${D.stock.high_onhand_diff}개 현재고 원본 미확인) · Dead ${D.stock.dead.Dead} · 수요 0 재고 ${D.stock.zero_demand_stock} SKU`, D.stock.high_onhand_diff ? 'part' : 'ok'],
     ['MP 시스템 반영·주간 운영', '운영안 제안까지 (원본 파일 재확인 후 반영)', 'next'],
   ];
   const tr = [['계획 목표', '확인한 결과', '판정']];
   rows.forEach(([a, b, v]) => tr.push([a, b, cellOpt(V[v][0], { bold: true, color: C.white, fill: { color: V[v][1] }, align: 'center' })]));
-  table(s, tr, { x: MX, y: 1.72, w: CW, colW: [3.2, CW - 3.2 - 1.5, 1.5], rowH: 0.6, fontSize: 12, headSize: 12.5 });
+  // 행 수가 늘어도 아래 판정 기준(y 6.55)과 겹치지 않게 행 높이를 맞춘다
+  table(s, tr, { x: MX, y: 1.72, w: CW, colW: [3.2, CW - 3.2 - 1.5, 1.5], rowH: Math.min(0.6, 4.7 / tr.length), fontSize: 12, headSize: 12.5 });
   T(s, '판정 기준: 달성 = 근거 수치로 확인 · 부분 = 일부만 확인되거나 나빠진 지표가 있음 · 미검증 = 확인하지 않음 · 후속 = 이번 범위 밖',
     { x: MX, y: 6.55, w: CW, h: 0.3, fontSize: 10.5, color: C.gray, valign: 'middle' });
 })();
@@ -1444,12 +1533,12 @@ divider(4);
     { x: 1.8, y: 2.06, w: 10.6, h: 0.42, fontSize: 13.5, color: C.white, valign: 'middle' });
   num(s, 2, 0.9, 2.78, 0.62, C.teal, C.white, 18);
   T(s, '무엇끼리 비교했나', { x: 1.8, y: 2.7, w: 10.6, h: 0.36, fontSize: 15, bold: true, color: C.sky, valign: 'middle' });
-  T(s, `가중치 ${man(SPACE)} 조합을 AI 방식으로 탐색해 고르고, 고를 때 쓰지 않은 실제 출고와 네 가지 기준을 같은 잣대로 비교했습니다.`,
+  T(s, `그룹별 가중치 후보 ${CANDS.length}개를 ${CANDS.length * NG}번 채점해 고르고(작은 그룹은 전체 합산값), 고를 때 쓰지 않은 실제 출고와 네 가지 기준을 같은 잣대로 비교했습니다.`,
     { x: 1.8, y: 3.06, w: 10.6, h: 0.42, fontSize: 13.5, color: C.white, valign: 'middle' });
   num(s, 3, 0.9, 3.78, 0.62, C.teal, C.white, 18);
   T(s, '결과는', { x: 1.8, y: 3.7, w: 10.6, h: 0.36, fontSize: 15, bold: true, color: C.sky, valign: 'middle' });
   const res = [
-    wsReady ? `AI 탐색 가중치로 검증 구간 수요 오차율이 ${pct(wsCur.wape)} → ${pct(wsNew.wape)}로 낮아졌습니다 (개선은 ${topContribText}에 몰림).` : `가중치 탐색 결과는 ${PENDING}입니다.`,
+    wsReady ? `Grid Search로 고른 가중치로 검증 구간 WAPE가 ${pct(wsCur.wape)} → ${pct(wsNew.wape)}로 낮아졌습니다 (개선은 ${topContribText}에 몰림).` : `가중치 탐색 결과는 ${PENDING}입니다.`,
     `세 산식 기준 중 ${bestWape}의 수요 오차가 가장 낮았습니다 (오차율 ${pct(M[bestWape].wape)}, ${VAL}).`,
     `산식은 기존수기보다 재고가 적고(${f1(M['가중평균'].days_median)} 대 ${f1(M['기존수기'].days_median)}일) 결품 방어율도 낮습니다(${pct(M['가중평균'].cover)} 대 ${pct(M['기존수기'].cover)}). 서비스 수준(Z) 조정이 다음 과제입니다.`,
   ];
@@ -1462,21 +1551,22 @@ divider(4);
 // ======================================================================= 부록 1. 용어 풀이
 (function glossary() {
   const s = slide({
-    title: '부록 1. 용어와 기호 풀이',
-    sub: '본문에서 쓴 약어·지표·구간 이름과 산식 기호',
+    title: '부록 1. 용어 풀이',
+    sub: '본문에서 쓴 약어·지표·구간 이름',
     tagText: '부록', tagKind: 'light', source: `${SRC} › 적용기준 · README.md`,
   });
   const left = [
     ['안전재고', '수요가 예측보다 많을 때를 대비해 더 들고 있는 재고'],
     ['안전재고일수', '안전재고 ÷ 일평균 수요. MP 일별 안전재고를 대체할 값'],
-    ['적정 재고일수', '리드타임 + 안전재고일수. 발주점을 일수로 본 값(비교용)'],
+    ['적정 재고일수', 'ROP ÷ 일평균. SKU마다 ROP는 다르고, 한 SKU의 세 기준은 같은 ROP를 각 기준 수요로 나눔 (산식 문서 §2(5) "적정 안전재고일수")'],
     ['리드타임 (LT)', '발주에서 입고까지 걸리는 일수'],
     ['발주점 (ROP)', '리드타임 수요 + 안전재고. 현재고가 이 아래면 발주'],
     ['Z값', `재고등급별 서비스 수준 계수 (${String(D.criteria['Z값'] || '').replace(/,\s*/g, ' · ')}). 클수록 안전재고가 큼`],
-    ['수요 편차 (σ)', '주간 수요가 평균에서 흔들리는 정도 (모표준편차) · 보정계수 k: 실적·FCST기준에 곱하는 현업 입력값'],
+    ['수요 편차 (σ)', '주간 수요가 평균에서 흔들리는 정도 (모표준편차). 안전재고는 SKU마다 가중평균 편차로 계산(세 기준 공통)'],
     ['수요 오차율 (WAPE)', 'Σ|예측 − 실제| ÷ Σ실제. 낮을수록 잘 맞음'],
     ['편향', 'Σ(예측 − 실제) ÷ Σ실제. +는 과대예측, −는 과소예측'],
     ['기존수기', `지금 MP의 고정 일별 안전재고(${oldLevels.join('·')}일)로 만든 비교 기준`],
+    ['Dead Risk · 결품확률', '재고주수 27주 이상 Dead, 13주 이상 Slow · 1 − NORM.S.DIST(현재고 Z), 50% 이상 High'],
   ];
   const right = [
     ['목표재고량', '산식 기준은 발주점, 기존수기는 리드타임 수요 + 기존 안전재고일수 × 일평균 수요'],
@@ -1487,9 +1577,9 @@ divider(4);
     ['선택 구간 · 검증 구간', `가중치 탐색에서 w를 고른 ${SEL} · 확인한 ${HOLD} (시계열 검증)`],
     ['실적 가중치 (w)', '가중평균 수요에서 실적평균의 비중 (FCST는 1 − w)'],
     ['그룹 · 전체 합산 최적', `그룹 안에서 고른 w · SKU ${MINSKU}개 미만 그룹은 전체를 합쳐 고른 w (과적합 방지)`],
-    ['그리드 탐색', '후보 값을 빠짐없이 계산해 가장 좋은 값을 고르는 머신러닝 하이퍼파라미터 탐색 방법'],
+    ['Grid Search', '후보 값을 빠짐없이 계산해 가장 좋은 값을 고르는 방법'],
     ['MLOps', '데이터 → 산출 → 검증 → 배포 → 모니터링을 자동·재현 가능하게 운영하는 방식'],
-    ['산식 기호', 'Hm 실적평균 · Fm FCST평균 · wh/wf 가중치 · G 가중평균 수요 · K 리드타임 수요 · L 리드타임 수요 편차 · T 안전재고 · S 안전재고일수 · U 적정 재고일수'],
+    ['보정계수 (k)', '과소예측 보정계수. 실적기준·FCST기준의 평균 수요에 곱하는 현업 입력값 (0이거나 3 초과면 그 수요 오차율만 채점 제외)'],
   ];
   const tw = (CW - 0.3) / 2;
   [left, right].forEach((list, k) => {
@@ -1509,19 +1599,19 @@ divider(4);
   const meaning = [
     ['구매마스터없음', '출고·FCST에만 있고 구매마스터에 없는 SKU'],
     ['등급없음', '계산 재고등급이 없음 (Z 관련 값 비움)'],
-    ['수요없음', '가중평균 주수요가 0 (일수 비움)'],
+    ['수요없음', '가중평균 주수요가 0 (일수·재고주수·Dead Risk 비움)'],
     ['실적없음', '출고 시트에 SKU가 없거나 실적 주차 값이 모두 빈 칸'],
     ['FCST없음', 'SCM FCST 시트에 SKU가 없음'],
     ['가중치없음', '실적 가중치나 FCST 가중치가 비어 있음'],
     ['가중치합오류', '두 가중치의 합이 1이 아님 (값은 그대로 사용)'],
     ['리드타임없음', '리드타임이 없거나 0 이하'],
-    ['보정계수없음', '과소예측 보정계수가 없음 (실적·FCST기준 비움)'],
-    ['보정계수이상', '보정계수가 0이거나 3보다 큼 (계산은 그대로, 실적·FCST기준 채점 제외)'],
+    ['보정계수없음', '과소예측 보정계수가 없음 (실적·FCST기준 수요·일수 비움, 수요 오차만 채점 제외)'],
+    ['보정계수이상', '보정계수가 0이거나 3보다 큼 (계산은 그대로, 실적·FCST기준 수요 오차만 채점 제외)'],
   ];
   const rows = [['메모', '뜻', 'SKU 수']];
   meaning.forEach(([k, v]) => rows.push([cellOpt(k, { bold: true, color: C.navy }), v, cellOpt(String(D.memos.counts[k] || 0), { align: 'center', bold: true })]));
   table(s, rows, { x: MX, y: 1.72, w: CW, colW: [2.3, CW - 2.3 - 1.4, 1.4], rowH: 0.43, fontSize: 12, headSize: 12 });
-  T(s, `참고: 가중평균 발주 판정 — 발주필요 ${D.memos.order_needed} · 정상 ${D.memos.order_ok} · 판정 없음 ${D.memos.total - D.memos.order_needed - D.memos.order_ok}`,
+  T(s, `참고: 가중평균 발주 판정 — 발주필요 ${D.memos.order_needed} · 정상 ${D.memos.order_ok} · 판정 없음 ${D.memos.total - D.memos.order_needed - D.memos.order_ok} · 현재고 일부가 원본 미확인(엑셀과 다른 현재고 ${XL.onhand_diff}건)이라 판정이 바뀔 수 있음`,
     { x: MX, y: 6.6, w: CW, h: 0.3, fontSize: 10.5, color: C.gray, valign: 'middle' });
 })();
 
@@ -1529,10 +1619,10 @@ divider(4);
 (function appendixRules() {
   const s = slide({
     title: '부록 3. 산식과 사후 검증 규칙 상세',
-    sub: '적용기준 시트 문구 그대로 · WK는 본문의 W와 같은 표기 · 이 표의 "검증 구간"은 본문의 사후 검증 구간 W35~43',
+    sub: '적용기준 시트 문구 (항목명 일부를 본문 용어로 바꿈) · WK = W · 이 표의 검증 구간 = 사후 검증 구간',
     tagText: '부록', tagKind: 'light', source: `${SRC} › 적용기준`,
   });
-  const keys = ['실적 주차', 'FCST 주 수', '검증 주차', '평균·σ 정의', '재고등급', '기존수기 목표재고량', '결품 방어', '범위 정의'];
+  const keys = ['실적 주차', 'FCST 주 수', '검증 주차', '평균·σ 정의', '재고등급', '세 기준 관계(산식 문서 §2(5))', '보정계수 이상', '기존수기 목표재고량', '결품 방어', '범위 정의'];
   const rows = [['항목', '내용']];
   keys.filter((k) => D.criteria[k]).forEach((k) => rows.push([cellOpt(k === '검증 주차' ? '사후 검증 주차' : k, { bold: true, color: C.navy }), String(D.criteria[k])]));
   table(s, rows, { x: MX, y: 1.65, w: CW, colW: [2.2, CW - 2.2], fontSize: 10.5, headSize: 11, rowH: [0.36, 0.34, 0.34, 0.34, 0.5, 0.72, 0.5, 0.36, 0.72] });
@@ -1542,7 +1632,7 @@ divider(4);
 (function appendixWs() {
   const s = slide({
     title: '부록 4. 가중치 탐색 규칙',
-    sub: '가중치탐색.xlsx 적용기준 시트 문구를 그대로 옮겼습니다',
+    sub: '가중치탐색.xlsx 적용기준 시트 문구 · 마지막 행 그룹별 감소 몫은 extract.py 계산값',
     tagText: '부록', tagKind: 'light', source: WS ? `${WS.source} › 적용기준` : 'out/가중치탐색.xlsx (산출 예정)',
   });
   const keys = ['선택 구간', '검증 구간', '참고 전체 구간', '후보', '단위', '고르는 기준', '동점 규칙', '작은 그룹 규칙', '현재유지', '한계'];
@@ -1561,9 +1651,9 @@ divider(4);
     tagText: '부록', tagKind: 'light', source: 'README.md · presentation/extract.py · presentation/build.js',
   });
   const cmds = [
-    ["$BASE = '<기준 파일: 8/28 재고등급·안전재고 점검 xlsx>'", C.white],
+    ["$BASE = 'data\\재고등급_및_안전재고_수준_점검_가중평균수요_적용_20260828_사진전사_보완.xlsx'", C.white],
     ["$ACT  = 'data\\W44_가중평균수요_반영_상품_발주점검_업로드.xlsx'", C.white],
-    ['# 1. 산출·사후 검증 / 2. AI 가중치 탐색', C.mute],
+    ['# 1. 산출·사후 검증 / 2. 가중치 탐색', C.mute],
     [`uv run python -m safety_stock $BASE --actual $ACT -o ${SRC.replace(/\//g, '\\')}`, C.white],
     ['uv run python -m safety_stock.weight_search $BASE --actual $ACT -o out\\가중치탐색.xlsx', C.white],
     ['# 3. 발표 숫자 추출 → 발표자료 생성 / 4. 자동 테스트', C.mute],
@@ -1574,11 +1664,11 @@ divider(4);
   T(s, cmds.map(([t, col], i) => ({ text: t, options: { color: col, breakLine: i < cmds.length - 1 } })),
     { x: MX + 0.3, y: 1.8, w: CW - 0.6, h: 2.6, fontFace: 'Consolas', fontSize: 11, valign: 'middle', paraSpaceAfter: 3 });
   const files = [
-    ['입력', '기준 파일(8/28 재고등급·안전재고 점검) · W44 업로드 파일(사후 실제 출고, 검증 전용)'],
+    ['입력', '기준 파일(8/28 재고등급·안전재고 점검) · W44 업로드 파일(사후 실제 출고, 검증 전용, BID 1건 SKU 코드를 기준 파일에 맞춘 테스트 데이터)'],
     ['결과', `${SRC} · ${D.sources.search}`],
     ['발표', 'presentation/data.json → out/발표_적정재고일수.pptx'],
-    ['코드 영역', 'purchase_master(구매마스터·재고등급) · mp_simulation(MP 시뮬레이션) · inventory_days(재고일수·사후 검증) · weight_search(AI 가중치 탐색) · presentation(발표 자동 생성)'],
-    ['검증', `자동 테스트 ${int(TESTS)}개 (uv run pytest)`],
+    ['코드 영역', 'purchase_master(구매마스터·재고등급) · mp_simulation(MP 시뮬레이션) · inventory_days(재고일수·사후 검증) · weight_search(가중치 탐색) · presentation(발표 자동 생성)'],
+    ['검증', `자동 테스트 ${TESTS_TXT} (uv run pytest)`],
   ];
   const rows = [['구분', '파일']];
   files.forEach(([a, b]) => rows.push([cellOpt(a, { bold: true, color: C.navy }), b]));

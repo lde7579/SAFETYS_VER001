@@ -27,6 +27,34 @@ def test_compute_basis_matches_excel_reference():
     assert round(b.target_days) == 108 and round(b.ss_days) == 8 and b.order == 'ORDER'
 
 
+def test_stock_status_and_stockout_risk():
+    # 산식 문서 §2(1)(2)(3)(7): 재고주수, Dead Risk, 현재 재고 Z, 결품확률, 결품 위험등급
+    b = compute_basis(191, 59, 100, 'C', 722)
+    assert b.stock_weeks == approx(722 / 191) and b.dead_risk == 'Normal'
+    assert b.onhand_z == approx((722 - b.lt_demand) / b.lt_sigma)
+    # 현재고가 LT 수요보다 훨씬 적으므로 결품확률은 1에 가깝고 High
+    assert b.stockout_prob == approx(1 - 0.5 * math.erfc(-b.onhand_z / math.sqrt(2)))
+    assert b.stockout_prob > 0.99 and b.stockout_risk == 'High'
+    # 현재고 = LT 평균수요면 Z = 0, 결품확률 50% → High(경계 포함)
+    lt = 100 * 10 / 7
+    mid = compute_basis(100, 10, 10, 'A', lt)
+    assert mid.onhand_z == approx(0) and mid.stockout_prob == approx(0.5)
+    # 경계값: 27주 Dead, 13주 Slow
+    assert compute_basis(10, 1, 7, 'A', 270).dead_risk == 'Dead'
+    assert compute_basis(10, 1, 7, 'A', 130).dead_risk == 'Slow'
+    assert compute_basis(10, 1, 7, 'A', 129).dead_risk == 'Normal'
+
+
+def test_stockout_risk_bounds_and_blanks():
+    from safety_stock.inventory_days.calc import stockout_risk
+    assert (stockout_risk(0.5), stockout_risk(0.3), stockout_risk(0.299), stockout_risk(None)) == ('High', 'Mid', 'Low', None)
+    # 수요 0이면 재고주수를 비우고, 편차 0이면 Z·결품확률을 비운다
+    zero = compute_basis(0, 0, 7, 'A', 10)
+    assert zero.stock_weeks is None and zero.dead_risk is None and zero.onhand_z is None and zero.stockout_prob is None
+    no_onhand = compute_basis(10, 1, 7, 'A', None)
+    assert no_onhand.stock_weeks is None and no_onhand.stockout_risk is None
+
+
 def test_compute_sku_three_bases():
     inp = SkuInputs(sku='X', group='G', name='n', grade='B', weight_actual=0.7, weight_fcst=0.3,
                     lead_time_days=14, current_ss_days=30, correction=1.5, onhand=50,
@@ -39,6 +67,11 @@ def test_compute_sku_three_bases():
     assert w.target_days == approx(w.rop / (w.demand_week / 7)) and w.order == 'OK'
     assert r.bases['실적기준'].demand_week == approx(30) and r.bases['실적기준'].sigma_week == approx(sd)
     assert r.bases['FCST기준'].demand_week == approx(18) and r.bases['FCST기준'].sigma_week == 0
+    # 산식 문서 §2(5): ROP·적정 안전재고는 가중평균 하나, 실적·FCST기준은 일수만 각 기준 수요로 나눈다
+    for b, d in (('실적기준', 30), ('FCST기준', 18)):
+        x = r.bases[b]
+        assert x.rop == w.rop and x.safety_stock == w.safety_stock and x.order == w.order
+        assert x.target_days == approx(w.rop / (d / 7)) and x.ss_days == approx(w.safety_stock / (d / 7))
     assert r.memo == []
 
 
@@ -74,13 +107,18 @@ def test_build_inputs_fcst_only_sku_and_order():
     assert inputs[2].fcst13 == [1, 0] and inputs[2].in_master is False
 
 
-def test_z_none_when_demand_none():
+def test_missing_correction_blanks_days_only():
+    # 보정계수가 없으면 실적·FCST기준 수요·일수는 비우고, Z·ROP 등은 SKU의 가중평균 값을 그대로 쓴다(§2(5))
     inp = SkuInputs(sku='X', group=None, name=None, grade='B', weight_actual=0.7, weight_fcst=0.3,
                     lead_time_days=14, current_ss_days=None, correction=None, onhand=1,
                     actual_hist=[1, 2], fcst13=[1.0] * 13)
     r = compute_sku(inp)
-    assert r.bases['실적기준'].z is None and r.bases['FCST기준'].z is None
-    assert r.bases['가중평균'].z == 1.282
+    w = r.bases['가중평균']
+    assert w.z == 1.282
+    for b in ('실적기준', 'FCST기준'):
+        x = r.bases[b]
+        assert x.demand_week is None and x.target_days is None and x.ss_days is None
+        assert x.z == w.z and x.rop == w.rop
 
 
 def test_negative_lead_time_does_not_raise():
@@ -128,11 +166,13 @@ def test_all_blank_actual_rows_count_as_no_actual():
     r = compute_sku(_inp(actual_hist=[None, None]))
     assert '실적없음' in r.memo and r.actual_mean is None
     assert r.bases['가중평균'].demand_week == approx(0.3 * 12)  # 계산은 기존대로(실적 0)
-    # Task 7 규칙: 실적없음이면 기존수기·가중평균·실적기준은 채점 제외, FCST기준은 채점
+    # 실적없음이면 기존수기·가중평균·실적기준은 채점 제외. FCST기준은 수요 오차만 채점하고,
+    # 결품 방어는 ROP(가중평균, 산식 문서 §2(5))를 함께 쓰므로 가중평균처럼 제외한다
     [row] = validate([r], WeeklySales([35], {'X': [10.0]}), range(35, 36))
     for b in ('기존수기', '가중평균', '실적기준'):
         assert row.checks[b].excluded == '실적없음' and row.checks[b].error_week is None
-    assert row.checks['FCST기준'].excluded is None and row.checks['FCST기준'].error_week is not None
+    f = row.checks['FCST기준']
+    assert f.excluded == '실적없음(결품방어만)' and f.error_week is not None and f.covered is None
 
 
 def test_build_inputs_uses_given_grades():
