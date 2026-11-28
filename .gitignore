@@ -6,3 +6,9 @@ out/
 __pycache__/
 *.pyc
 .pytest_cache/
+
+# Claude Code 훅 임시 표시 파일
+.claude/.tests-pending
+.claude/settings.local.json
+# docs의 업무 엑셀(원본 데이터)도 올리지 않는다
+docs/*.xlsx
